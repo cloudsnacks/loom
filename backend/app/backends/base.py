@@ -1,0 +1,133 @@
+"""The types every agent backend shares.
+
+A backend runs agents somewhere: Amazon Bedrock AgentCore, or a self-hosted
+platform added as a plugin. Routers and services talk to a backend through
+``AgentBackend`` instead of calling a provider's API directly, so an agent can
+move between backends without its callers changing.
+
+This first version covers reading an agent's deployment status and invoking
+it. Deploying, updating and deleting stay in the agents router for now and
+move behind the interface next.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Iterator, Protocol, runtime_checkable
+
+
+class Capability(str, Enum):
+    """Something a backend can do that not every backend can.
+
+    The frontend reads these per agent and shows a capability the agent's
+    backend lacks as unavailable, with the reason, instead of hiding it.
+    """
+
+    INVOKE = "invoke"
+    STREAMING = "streaming"
+    MANAGED_NO_CODE = "managed_no_code"
+    CUSTOM_CODE = "custom_code"
+    MEMORY = "memory"
+    CODE_INTERPRETER = "code_interpreter"
+    BROWSER = "browser"
+    GUARDRAILS = "guardrails"
+    EVALUATIONS = "evaluations"
+    ONLINE_EVALUATIONS = "online_evaluations"
+    HUMAN_IN_THE_LOOP = "human_in_the_loop"
+    CHECKPOINTS = "checkpoints"
+    VPC = "vpc"
+    REGISTRY = "registry"
+
+
+@dataclass(frozen=True)
+class Capabilities:
+    """The set of capabilities one backend offers."""
+
+    supported: frozenset[Capability] = frozenset()
+
+    def supports(self, capability: Capability | str) -> bool:
+        return Capability(capability) in self.supported
+
+    def as_list(self) -> list[str]:
+        return sorted(c.value for c in self.supported)
+
+
+@dataclass(frozen=True)
+class BackendRef:
+    """Where one agent lives on its backend.
+
+    ``kind`` names the backend. ``data`` is whatever that backend needs to
+    find the agent again: an ARN, runtime id and region for AgentCore, a
+    namespace and resource names for a Kubernetes backend.
+    """
+
+    kind: str
+    data: dict[str, Any] = field(default_factory=dict)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.data.get(key, default)
+
+
+class DeploymentState(str, Enum):
+    """A backend-neutral reading of an agent's deployment state."""
+
+    CREATING = "creating"
+    READY = "ready"
+    UPDATING = "updating"
+    FAILED = "failed"
+    DELETING = "deleting"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class DeploymentStatus:
+    """An agent's deployment state on its backend."""
+
+    state: DeploymentState
+    native_status: str | None = None
+    reason: str | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class InvokeRequest:
+    """One turn sent to an agent.
+
+    The common fields are what every backend needs. ``options`` carries
+    backend-specific arguments through unchanged (for AgentCore, everything
+    ``invoke_agent`` or ``invoke_harness_stream`` accepts beyond these), so
+    moving a call site onto a backend changes nothing about what it sends.
+    """
+
+    session_id: str
+    prompt: str
+    qualifier: str = "DEFAULT"
+    actor_id: str | None = None
+    access_token: str | None = None
+    user_access_token: str | None = None
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+class BackendError(Exception):
+    """A backend could not do what was asked."""
+
+
+@runtime_checkable
+class AgentBackend(Protocol):
+    """What a backend provides to Loom."""
+
+    kind: str
+    display_name: str
+
+    def capabilities(self) -> Capabilities:
+        """What this backend can do."""
+        ...
+
+    def status(self, ref: BackendRef) -> DeploymentStatus:
+        """Read the agent's deployment state from the backend."""
+        ...
+
+    def invoke(self, ref: BackendRef, request: InvokeRequest) -> Iterator[dict[str, Any]]:
+        """Send one turn to the agent and stream the chunks it returns."""
+        ...

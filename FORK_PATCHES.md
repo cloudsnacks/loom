@@ -29,3 +29,14 @@ sync. We merge, never rebase.
 | File | Why | Offered upstream |
 |---|---|---|
 | `NOTICE` | Adds the cloudsnacks line for this fork | n/a |
+| `backend/app/models/agent.py` | `backend` and `backend_ref` columns: which backend an agent runs on, and its reference there | Yes, with `app/backends/` |
+| `backend/app/db.py` | The two columns in `_migrate_add_columns`, so existing databases get them (`backend` defaults to `agentcore`) | Yes, with `app/backends/` |
+| `backend/app/main.py` | Registers `routers/backends.py` (`GET /api/backends`, `GET /api/agents/{id}/backend`) | Yes, with `app/backends/` |
+
+## New files
+
+| File | What it is |
+|---|---|
+| `backend/app/backends/` | The backend interface (`AgentBackend`, `Capabilities`, `BackendRef`, `InvokeRequest`), the registry with `loom.backends` entry point plugins, and the AgentCore backend over the existing services |
+| `backend/app/routers/backends.py` | Lists backends and an agent's backend with their capabilities |
+| `backend/tests/test_backends.py` | Tests for all of the above |
