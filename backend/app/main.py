@@ -21,6 +21,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.db import init_db
+from app.plugins import load_router_plugins
 from app.routers import a2a, admin, agents, backends, approvals, auth, costs, credentials, evaluations, identity_providers, integrations, invocations, logs, mcp, memories, registry, security, settings, traces
 
 # Configure logging
@@ -121,6 +122,7 @@ app.include_router(registry.router)
 app.include_router(security.router)
 app.include_router(settings.router)
 app.include_router(traces.router)
+load_router_plugins(app)  # Modified by cloudsnacks (FORK_PATCHES.md)
 
 
 @app.get("/")
