@@ -74,6 +74,12 @@ class Agent(Base):
     # GetGuardrail summary of the agent's guardrail(s), read at deploy/update
     # time (JSON) so the agent page never calls Bedrock on load.
     guardrail_details = Column(Text, nullable=True)
+    # Modified by cloudsnacks (FORK_PATCHES.md): the backend this agent runs
+    # on (app.backends), and the backend's own reference to it as JSON. Empty
+    # backend_ref on an AgentCore agent means "read arn, runtime_id, region
+    # and harness_id", which is every agent created before backends existed.
+    backend = Column(String, nullable=False, default="agentcore", server_default="agentcore")
+    backend_ref = Column(Text, nullable=True)
 
     # Relationships
     sessions = relationship("InvocationSession", back_populates="agent", cascade="all, delete-orphan")

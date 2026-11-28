@@ -167,6 +167,9 @@ def _migrate_add_columns(eng) -> None:
         ("agents", "user_system_prompt", "TEXT"),
         ("agents", "guardrail_selection", "VARCHAR"),
         ("agents", "guardrail_details", "TEXT"),
+        # Modified by cloudsnacks (FORK_PATCHES.md): the backend an agent runs on.
+        ("agents", "backend", "VARCHAR DEFAULT 'agentcore'"),
+        ("agents", "backend_ref", "TEXT"),
     ]
 
     is_postgres = eng.dialect.name == "postgresql"
