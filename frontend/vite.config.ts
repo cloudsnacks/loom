@@ -10,8 +10,13 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
   resolve: {
-    alias: {
-      "@": path.resolve(__dirname, "./src"),
-    },
+    // Modified by cloudsnacks (FORK_PATCHES.md): a build that extends Loom
+    // points LOOM_EXTENSIONS_ENTRY at the module that registers its extensions.
+    alias: [
+      ...(process.env.LOOM_EXTENSIONS_ENTRY
+        ? [{ find: "@/extensions/installed", replacement: path.resolve(process.env.LOOM_EXTENSIONS_ENTRY) }]
+        : []),
+      { find: "@", replacement: path.resolve(__dirname, "./src") },
+    ],
   },
 });
