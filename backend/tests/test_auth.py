@@ -1,3 +1,4 @@
+# Modified by cloudsnacks (FORK_PATCHES.md): invoke patches target app.backends.agentcore.
 """Tests for authentication endpoints and JWT validation."""
 import unittest
 from unittest.mock import patch
@@ -162,7 +163,7 @@ class TestInvokeEndpointWithoutAuth(unittest.TestCase):
     @patch("app.routers.invocations.parse_agent_start_time")
     @patch("app.routers.invocations.compute_cold_start")
     @patch("app.routers.invocations.derive_log_group")
-    @patch("app.routers.invocations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     @patch("app.routers.invocations.compute_client_duration")
     def test_invoke_without_auth_header_works_with_explicit_loopback_bypass(
         self,

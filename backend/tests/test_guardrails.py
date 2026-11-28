@@ -1,3 +1,4 @@
+# Modified by cloudsnacks (FORK_PATCHES.md): invoke patches target app.backends.agentcore.
 """Tests for Bedrock Guardrails support (issue #17).
 
 Loom is control plane only: it resolves the effective guardrail at deploy
@@ -488,7 +489,7 @@ class TestGuardrailEndpoints(_DbTestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertIn("not allowed", resp.json()["detail"])
 
-    @patch("app.routers.invocations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_invoke_forwards_allowed_guardrail_and_relays_event(self, mock_invoke: MagicMock) -> None:
         block = gr.config_to_block(gr.GuardrailConfig(**_cfg(
             allowed=[{"guardrail_id": "zzz999", "guardrail_version": "DRAFT"}])), "agent")

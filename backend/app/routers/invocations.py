@@ -35,8 +35,10 @@ from app.routers.utils import (
     get_session_or_404,
 )
 
-from app.services.agentcore import invoke_agent, invoke_agent_ws
-from app.services.harness import invoke_harness_stream
+# Modified by cloudsnacks (FORK_PATCHES.md): agents are invoked through their
+# backend (app.backends) instead of the AgentCore services directly.
+from app.backends import InvokeRequest as BackendInvokeRequest, backend_for
+from app.services.agentcore import invoke_agent_ws
 from app.services.guardrails import (
     GuardrailError,
     guardrail_block_from_config_json,
@@ -640,22 +642,23 @@ async def invoke_agent_stream(
     aws_request_id: str | None = None
 
     try:
-        # Call invoke_agent service (returns a synchronous generator)
-        chunk_generator = invoke_agent(
-            arn=agent.arn,
-            qualifier=qualifier,
+        # Invoke on the agent's backend (returns a synchronous generator)
+        backend, backend_ref = backend_for(agent)
+        chunk_generator = backend.invoke(backend_ref, BackendInvokeRequest(
             session_id=session_id,
             prompt=prompt,
-            region=region,
-            access_token=access_token,
+            qualifier=qualifier,
             actor_id=actor_id,
-            dynamic_mcp_servers=dynamic_mcp_servers,
-            runtime_model_id=runtime_model_id,
-            approval_policies=approval_policies,
-            supports_elicitation=supports_elicitation,
+            access_token=access_token,
             user_access_token=user_access_token,
-            guardrail=guardrail_override,
-        )
+            options={
+                "dynamic_mcp_servers": dynamic_mcp_servers,
+                "runtime_model_id": runtime_model_id,
+                "approval_policies": approval_policies,
+                "supports_elicitation": supports_elicitation,
+                "guardrail": guardrail_override,
+            },
+        ))
 
         # Stream chunks to frontend. Each next() call on the synchronous
         # generator blocks while waiting for boto3's StreamingBody. Running
@@ -724,21 +727,21 @@ async def invoke_agent_stream(
                             elicit_content = None
 
                         # Re-invoke agent to unblock the elicitation callback
-                        resume_generator = invoke_agent(
-                            arn=agent.arn,
-                            qualifier=qualifier,
+                        resume_generator = backend.invoke(backend_ref, BackendInvokeRequest(
                             session_id=session_id,
                             prompt="",
-                            region=region,
-                            access_token=access_token,
+                            qualifier=qualifier,
                             actor_id=actor_id,
-                            dynamic_mcp_servers=None,
-                            runtime_model_id=runtime_model_id,
-                            supports_elicitation=True,
-                            elicitation_response={"action": elicit_action, "content": elicit_content},
+                            access_token=access_token,
                             user_access_token=user_access_token,
-                            guardrail=guardrail_override,
-                        )
+                            options={
+                                "dynamic_mcp_servers": None,
+                                "runtime_model_id": runtime_model_id,
+                                "supports_elicitation": True,
+                                "elicitation_response": {"action": elicit_action, "content": elicit_content},
+                                "guardrail": guardrail_override,
+                            },
+                        ))
 
                         def _next_elicit_resume():
                             return next(resume_generator, _sentinel)
@@ -809,20 +812,20 @@ async def invoke_agent_stream(
                             interrupt_response_payload = [
                                 {"interruptResponse": {"interruptId": intr["id"], "name": intr["name"], "response": response_value}}
                             ]
-                            resume_generator = invoke_agent(
-                                arn=agent.arn,
-                                qualifier=qualifier,
+                            resume_generator = backend.invoke(backend_ref, BackendInvokeRequest(
                                 session_id=session_id,
                                 prompt="",
-                                region=region,
-                                access_token=access_token,
+                                qualifier=qualifier,
                                 actor_id=actor_id,
-                                dynamic_mcp_servers=None,
-                                runtime_model_id=runtime_model_id,
-                                interrupt_response=interrupt_response_payload,
+                                access_token=access_token,
                                 user_access_token=user_access_token,
-                                guardrail=guardrail_override,
-                            )
+                                options={
+                                    "dynamic_mcp_servers": None,
+                                    "runtime_model_id": runtime_model_id,
+                                    "interrupt_response": interrupt_response_payload,
+                                    "guardrail": guardrail_override,
+                                },
+                            ))
 
                             def _next_resume():
                                 return next(resume_generator, _sentinel)
@@ -1253,22 +1256,23 @@ async def invoke_harness_agent_stream(
     harness_output_tokens = 0
 
     try:
-        chunk_generator = invoke_harness_stream(
-            harness_arn=agent.arn,
+        backend, backend_ref = backend_for(agent)
+        chunk_generator = backend.invoke(backend_ref, BackendInvokeRequest(
             session_id=session_id,
             prompt=prompt,
-            region=agent.region,
-            model_id=harness_model_override,
             actor_id=actor_id,
             access_token=access_token,
-            tools=invoke_tools,
             user_access_token=user_access_token,
-            provider=agent_provider,
-            litellm_api_key_arn=agent_litellm_api_key_arn,
-            litellm_api_base=agent_litellm_api_base,
-            additional_params=harness_additional,
-            guardrail_ref=harness_guardrail_ref,
-        )
+            options={
+                "model_id": harness_model_override,
+                "tools": invoke_tools,
+                "provider": agent_provider,
+                "litellm_api_key_arn": agent_litellm_api_key_arn,
+                "litellm_api_base": agent_litellm_api_base,
+                "additional_params": harness_additional,
+                "guardrail_ref": harness_guardrail_ref,
+            },
+        ))
 
         _sentinel = object()
 
@@ -1288,7 +1292,6 @@ async def invoke_harness_agent_stream(
                 # Inline function HITL: the harness paused waiting for a tool result.
                 # Loop to handle multiple consecutive HITL rounds.
                 from app.routers.approvals import create_approval_request, wait_for_approval
-                from app.services.harness import resume_harness_stream
 
                 pending_tool_stop = chunk["content"]
                 logger.info("HITL tool_use_stop event: %s", json.dumps(pending_tool_stop))
@@ -1343,20 +1346,21 @@ async def invoke_harness_agent_stream(
                         "HITL resuming harness: tool=%s status=%s content=%s",
                         tool_name, tool_result_status, tool_result_content,
                     )
-                    resume_generator = resume_harness_stream(
-                        harness_arn=agent.arn,
+                    resume_generator = backend.invoke(backend_ref, BackendInvokeRequest(
                         session_id=session_id,
-                        tool_use_id=tool_use_id,
-                        tool_name=tool_name,
-                        tool_input=tool_input,
-                        tool_result_content=tool_result_content,
-                        tool_result_status=tool_result_status,
-                        region=agent.region,
-                        tools=invoke_tools,
-                        access_token=access_token,
+                        prompt="",
                         actor_id=actor_id,
+                        access_token=access_token,
                         user_access_token=user_access_token,
-                    )
+                        options={
+                            "tool_use_id": tool_use_id,
+                            "tool_name": tool_name,
+                            "tool_input": tool_input,
+                            "tool_result_content": tool_result_content,
+                            "tool_result_status": tool_result_status,
+                            "tools": invoke_tools,
+                        },
+                    ))
 
                     def _next_resume():
                         return next(resume_generator, _sentinel)

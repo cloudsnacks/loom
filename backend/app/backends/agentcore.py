@@ -87,6 +87,16 @@ class AgentCoreBackend:
         if not arn:
             raise BackendError("AgentCore reference has no arn")
         if ref.get("harness_id"):
+            if "tool_use_id" in request.options:
+                return harness_service.resume_harness_stream(
+                    harness_arn=arn,
+                    session_id=request.session_id,
+                    region=region,
+                    access_token=request.access_token,
+                    actor_id=request.actor_id,
+                    user_access_token=request.user_access_token,
+                    **request.options,
+                )
             return harness_service.invoke_harness_stream(
                 harness_arn=arn,
                 session_id=request.session_id,

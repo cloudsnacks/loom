@@ -1,3 +1,4 @@
+# Modified by cloudsnacks (FORK_PATCHES.md): invoke patches target app.backends.agentcore.
 """Tests for runtime model selection feature (issue #78)."""
 import json
 import unittest
@@ -299,7 +300,7 @@ class TestModelSelection(unittest.TestCase):
             allowed_models=["us.anthropic.claude-sonnet-4-6", "us.anthropic.claude-haiku-4-5-20251001-v1:0"])
         agent.set_available_qualifiers(["DEFAULT"])
         self.session.commit()
-        with patch("app.routers.invocations.invoke_agent", return_value=iter([{"type": "text", "content": "hi"}])), \
+        with patch("app.backends.agentcore.agentcore_service.invoke_agent", return_value=iter([{"type": "text", "content": "hi"}])), \
              patch("app.routers.invocations.count_input_tokens", return_value=1), \
              patch("app.routers.invocations.count_output_tokens", return_value=1):
             resp = self.client.post(f"/api/agents/{agent.id}/invoke", json={"prompt": "Hello", **body})
