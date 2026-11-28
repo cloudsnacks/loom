@@ -1,3 +1,4 @@
+# Modified by cloudsnacks (FORK_PATCHES.md): lifecycle patches target app.backends.agentcore.
 """Tests for tag policy CRUD, tag resolution, and tag enforcement during deployment."""
 import json
 import unittest
@@ -348,7 +349,7 @@ class TestDeployWithTags(unittest.TestCase):
         Base.metadata.drop_all(bind=self.engine)
         Base.metadata.create_all(bind=self.engine)
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_with_tags_stored_on_agent(
         self, mock_build_artifact, mock_create_runtime
@@ -398,7 +399,7 @@ class TestDeployWithTags(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("loom:group", response.json()["detail"])
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_no_policies_succeeds(
         self, mock_build_artifact, mock_create_runtime
@@ -425,7 +426,7 @@ class TestDeployWithTags(unittest.TestCase):
         agent = self.session.query(Agent).filter(Agent.name == "no_policy_agent").first()
         self.assertEqual(agent.get_tags(), {})
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_tags_passed_to_create_runtime(
         self, mock_build_artifact, mock_create_runtime
@@ -453,7 +454,7 @@ class TestDeployWithTags(unittest.TestCase):
         self.assertIn("tags", call_kwargs)
         self.assertEqual(call_kwargs["tags"]["loom:application"], "testapp")
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_tags_in_agent_response(
         self, mock_build_artifact, mock_create_runtime
@@ -490,7 +491,7 @@ class TestDeployWithTags(unittest.TestCase):
         agent_data = [a for a in list_resp.json() if a["id"] == agent_id][0]
         self.assertIn("tags", agent_data)
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_with_optional_custom_tag(
         self, mock_build_artifact, mock_create_runtime
@@ -521,7 +522,7 @@ class TestDeployWithTags(unittest.TestCase):
         agent = self.session.query(Agent).filter(Agent.name == "custom_tag_agent").first()
         self.assertEqual(agent.get_tags()["cost-center"], "default-cc")
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_custom_tag_override(
         self, mock_build_artifact, mock_create_runtime

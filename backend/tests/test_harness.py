@@ -1,3 +1,4 @@
+# Modified by cloudsnacks (FORK_PATCHES.md): lifecycle patches target app.backends.agentcore.
 """Tests for AgentCore Harness deployment and management."""
 import json
 import unittest
@@ -53,7 +54,7 @@ class TestHarnessDeployment(unittest.TestCase):
         Base.metadata.drop_all(bind=self.engine)
         Base.metadata.create_all(bind=self.engine)
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_deploy_harness_creates_agent(self, mock_create):
         mock_create.return_value = {
             "harnessId": "h-abc123",
@@ -90,7 +91,7 @@ class TestHarnessDeployment(unittest.TestCase):
         self.assertEqual(agent.deployment_status, "deployed")
         self.assertEqual(agent.runtime_id, "rt-auto")
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_deploy_harness_failure_sets_failed_status(self, mock_create):
         mock_create.side_effect = Exception("AWS error")
 
@@ -112,7 +113,7 @@ class TestHarnessDeployment(unittest.TestCase):
         self.assertEqual(agent.deployment_status, "failed")
         self.assertEqual(agent.status, "FAILED")
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     @patch("boto3.client")
     def test_deploy_harness_does_not_delete_preexisting_same_name_harness(self, mock_boto3_client, mock_create):
         """A harness Loom has no row for (another group's, or one created
@@ -232,7 +233,7 @@ class TestHarnessDeployment(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("Invalid agent name", response.json()["detail"])
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_deploy_harness_with_mcp_servers(self, mock_create):
         server = McpServer(
             name="test_mcp",
@@ -272,7 +273,7 @@ class TestHarnessDeployment(unittest.TestCase):
         self.assertEqual(tools[0]["name"], "test_mcp")
         self.assertEqual(tools[0]["config"]["remoteMcp"]["url"], "http://localhost:3000/mcp")
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_deploy_harness_with_model_params(self, mock_create):
         mock_create.return_value = {
             "harnessId": "h-params",
@@ -300,8 +301,8 @@ class TestHarnessDeployment(unittest.TestCase):
         self.assertEqual(call_kwargs["max_iterations"], 15)
         self.assertEqual(call_kwargs["max_tokens"], 4096)
 
-    @patch("app.routers.agents.delete_harness_api")
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.delete_harness")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_delete_harness_agent(self, mock_create, mock_delete):
         mock_create.return_value = {
             "harnessId": "h-del",
@@ -327,8 +328,8 @@ class TestHarnessDeployment(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         mock_delete.assert_called_once_with("h-del", "us-east-1")
 
-    @patch("app.routers.agents.get_harness_api")
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.get_harness")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_status_polls_harness(self, mock_create, mock_get):
         mock_create.return_value = {
             "harnessId": "h-status",
@@ -364,8 +365,8 @@ class TestHarnessDeployment(unittest.TestCase):
         data = response.json()
         self.assertEqual(data["status"], "READY")
 
-    @patch("app.routers.agents.get_harness_api")
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.get_harness")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_refresh_harness_agent(self, mock_create, mock_get):
         mock_create.return_value = {
             "harnessId": "h-refresh",
@@ -412,7 +413,7 @@ class TestHarnessDeployment(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("MCP server IDs not found", response.json()["detail"])
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_deploy_harness_rejects_client_supplied_remote_mcp_tool(self, mock_create):
         """A raw remote_mcp harness_tool would share a connector's name but
         point at a caller-chosen URL, and invocation-time credential merging
@@ -438,7 +439,7 @@ class TestHarnessDeployment(unittest.TestCase):
         agent = self.session.query(Agent).filter(Agent.name == "planted_tool_harness").first()
         self.assertIsNone(agent)
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_deploy_harness_stores_config(self, mock_create):
         mock_create.return_value = {
             "harnessId": "h-cfg",
@@ -774,7 +775,7 @@ class TestDeployHarnessLitellmProvider(unittest.TestCase):
         Base.metadata.drop_all(bind=self.engine)
         Base.metadata.create_all(bind=self.engine)
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     @patch("app.routers.agents.create_api_key_credential_provider")
     @patch("app.services.litellm.vend_virtual_key")
     @patch("app.services.litellm.get_agent_base_url")
@@ -833,8 +834,8 @@ class TestDeployHarnessLitellmProvider(unittest.TestCase):
         self.assertEqual(config_data["base_url"], "https://my-proxy.example.com")
         self.assertEqual(config_data["litellm_api_key_credential_provider_name"], expected_cp)
 
-    @patch("app.routers.agents.update_harness_api")
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.update_harness")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     @patch("app.routers.agents.create_api_key_credential_provider")
     @patch("app.services.litellm.vend_virtual_key")
     @patch("app.services.litellm.get_agent_base_url")
