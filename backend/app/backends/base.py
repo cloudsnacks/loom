@@ -5,9 +5,10 @@ platform added as a plugin. Routers and services talk to a backend through
 ``AgentBackend`` instead of calling a provider's API directly, so an agent can
 move between backends without its callers changing.
 
-This first version covers reading an agent's deployment status and invoking
-it. Deploying, updating and deleting stay in the agents router for now and
-move behind the interface next.
+The interface covers an agent's lifecycle (deploy, update, status, delete)
+and invoking it. What a provider needs around those calls (for AgentCore:
+IAM roles, artifacts, credential providers) is still prepared by the agents
+router, which then makes the call through the backend.
 """
 
 from __future__ import annotations
@@ -91,6 +92,37 @@ class DeploymentStatus:
 
 
 @dataclass(frozen=True)
+class AgentSpec:
+    """What to deploy, or what to change on a deployed agent.
+
+    ``managed`` is true for an agent with no code of its own, which the
+    backend runs from a model, a prompt and tools; false for an agent that
+    brings its own code. ``options`` carries backend-specific arguments
+    through unchanged (for AgentCore, everything ``create_runtime``,
+    ``update_runtime``, ``create_harness`` or ``update_harness`` accepts
+    beyond the name and description).
+    """
+
+    name: str | None = None
+    description: str | None = None
+    managed: bool = False
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Deployment:
+    """The result of deploying or updating an agent.
+
+    ``ref`` is where the agent now lives. ``raw`` is the backend's own
+    response, for callers that still read provider fields from it.
+    """
+
+    ref: BackendRef
+    status: DeploymentStatus
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class InvokeRequest:
     """One turn sent to an agent.
 
@@ -127,8 +159,20 @@ class AgentBackend(Protocol):
         """What this backend can do."""
         ...
 
+    def deploy(self, spec: AgentSpec) -> Deployment:
+        """Create the agent on the backend."""
+        ...
+
+    def update(self, ref: BackendRef, spec: AgentSpec) -> Deployment:
+        """Change a deployed agent in place."""
+        ...
+
     def status(self, ref: BackendRef) -> DeploymentStatus:
         """Read the agent's deployment state from the backend."""
+        ...
+
+    def delete(self, ref: BackendRef) -> None:
+        """Remove the agent from the backend."""
         ...
 
     def invoke(self, ref: BackendRef, request: InvokeRequest) -> Iterator[dict[str, Any]]:

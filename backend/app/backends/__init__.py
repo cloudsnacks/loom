@@ -8,10 +8,12 @@ it at startup. See ``FORK_PATCHES.md`` at the repository root.
 
 from app.backends.base import (
     AgentBackend,
+    AgentSpec,
     BackendError,
     BackendRef,
     Capabilities,
     Capability,
+    Deployment,
     DeploymentState,
     DeploymentStatus,
     InvokeRequest,
@@ -26,12 +28,14 @@ from app.backends.registry import (
 
 __all__ = [
     "AgentBackend",
+    "AgentSpec",
     "BackendError",
     "BackendRef",
     "BackendRegistry",
     "Capabilities",
     "Capability",
     "DEFAULT_BACKEND",
+    "Deployment",
     "DeploymentState",
     "DeploymentStatus",
     "InvokeRequest",

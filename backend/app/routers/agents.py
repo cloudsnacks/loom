@@ -41,20 +41,20 @@ from app.routers.utils import (
     require_group_tag,
 )
 
+# Modified by cloudsnacks (FORK_PATCHES.md): agents are deployed, updated,
+# read and deleted through their backend (app.backends).
+from app.backends import AgentSpec, backend_for, get_registry
 from app.services.agentcore import describe_runtime, list_runtime_endpoints
 from app.services.deployment import (
     _merge_tags,
     bake_config_into_artifact,
     build_agent_artifact,
-    create_runtime,
-    delete_runtime,
     delete_runtime_endpoint,
     env_vars_total_bytes,
     get_runtime,
     get_runtime_endpoint,
     MAX_ENV_VARS_TOTAL_BYTES,
     MAX_SYSTEM_PROMPT_BYTES,
-    update_runtime,
 )
 from app.services.iam import (
     list_agentcore_roles,
@@ -74,12 +74,6 @@ from app.services.bedrock_invocation import (
     UnsupportedModelEndpointError,
     assert_model_supports_endpoint,
     invoke_model as invoke_bedrock_model,
-)
-from app.services.harness import (
-    create_harness as create_harness_api,
-    update_harness as update_harness_api,
-    get_harness as get_harness_api,
-    delete_harness as delete_harness_api,
 )
 from app.services.secrets import store_secret, get_secret, delete_secret
 from app.services.guardrails import (
@@ -2015,22 +2009,24 @@ def _deploy_agent_background(
 
         try:
             vpc_cfg = db.query(VpcConfig).filter(VpcConfig.id == request.vpc_config_id).first() if request.network_mode == "VPC" and request.vpc_config_id else None
-            response = create_runtime(
+            response = get_registry().get(agent.backend).deploy(AgentSpec(
                 name=request.name,
                 description=request.description,
-                role_arn=execution_role_arn,
-                env_vars=runtime_env_vars,
-                network_mode=request.network_mode,
-                vpc_subnet_ids=vpc_cfg.get_subnet_ids() if vpc_cfg else None,
-                vpc_security_group_ids=vpc_cfg.get_sg_ids() if vpc_cfg else None,
-                protocol=request.protocol,
-                lifecycle_config=lifecycle_config,
-                authorizer_config=authorizer_config,
-                artifact_bucket=artifact_bucket,
-                artifact_prefix=artifact_key,
-                tags=resolved_tags,
-                region=region,
-            )
+                options={
+                    "role_arn": execution_role_arn,
+                    "env_vars": runtime_env_vars,
+                    "network_mode": request.network_mode,
+                    "vpc_subnet_ids": vpc_cfg.get_subnet_ids() if vpc_cfg else None,
+                    "vpc_security_group_ids": vpc_cfg.get_sg_ids() if vpc_cfg else None,
+                    "protocol": request.protocol,
+                    "lifecycle_config": lifecycle_config,
+                    "authorizer_config": authorizer_config,
+                    "artifact_bucket": artifact_bucket,
+                    "artifact_prefix": artifact_key,
+                    "tags": resolved_tags,
+                    "region": region,
+                },
+            )).raw
 
             runtime_arn = response.get("agentRuntimeArn", "")
             runtime_id = response.get("agentRuntimeId", "")
@@ -2386,20 +2382,21 @@ def _update_deploy_agent_background(
 
         try:
             vpc_cfg = db.query(VpcConfig).filter(VpcConfig.id == request.vpc_config_id).first() if request.network_mode == "VPC" and request.vpc_config_id else None
-            response = update_runtime(
-                runtime_id=agent.runtime_id,
+            _backend, _backend_ref = backend_for(agent)
+            response = _backend.update(_backend_ref, AgentSpec(
                 description=request.description,
-                role_arn=agent.execution_role_arn,
-                env_vars=runtime_env_vars,
-                authorizer_config=authorizer_config,
-                artifact_bucket=artifact_bucket,
-                artifact_prefix=artifact_key,
-                network_mode=request.network_mode,
-                vpc_subnet_ids=vpc_cfg.get_subnet_ids() if vpc_cfg else None,
-                vpc_security_group_ids=vpc_cfg.get_sg_ids() if vpc_cfg else None,
-                lifecycle_config=lifecycle_config,
-                region=region,
-            )
+                options={
+                    "role_arn": agent.execution_role_arn,
+                    "env_vars": runtime_env_vars,
+                    "authorizer_config": authorizer_config,
+                    "artifact_bucket": artifact_bucket,
+                    "artifact_prefix": artifact_key,
+                    "network_mode": request.network_mode,
+                    "vpc_subnet_ids": vpc_cfg.get_subnet_ids() if vpc_cfg else None,
+                    "vpc_security_group_ids": vpc_cfg.get_sg_ids() if vpc_cfg else None,
+                    "lifecycle_config": lifecycle_config,
+                },
+            )).raw
 
             agent.description = request.description or agent.description
             agent.network_mode = request.network_mode
@@ -3032,29 +3029,32 @@ def _deploy_harness_background(
             db.commit()
             return
 
-        response = create_harness_api(
+        response = get_registry().get(agent.backend).deploy(AgentSpec(
+            managed=True,
             name=name,
-            execution_role_arn=execution_role_arn,
-            model_id=model_id,
-            system_prompt=system_prompt,
-            tools=harness_tools if harness_tools else None,
-            max_iterations=max_iterations,
-            max_tokens=max_tokens,
-            authorizer_config=authorizer_config,
-            network_mode=network_mode,
-            vpc_subnet_ids=vpc_subnet_ids,
-            vpc_security_group_ids=vpc_security_group_ids,
-            idle_timeout=idle_timeout,
-            max_lifetime=max_lifetime,
-            memory_arn=primary_memory_arn,
-            memory_retrieval_config=primary_memory_retrieval_config,
-            tags=resolved_tags if resolved_tags else None,
-            region=region,
-            provider=provider,
-            litellm_api_key_arn=litellm_cp_arn,
-            litellm_api_base=base_url,
-            additional_params=harness_additional_params(guardrail_block),
-        )
+            options={
+                "execution_role_arn": execution_role_arn,
+                "model_id": model_id,
+                "system_prompt": system_prompt,
+                "tools": harness_tools if harness_tools else None,
+                "max_iterations": max_iterations,
+                "max_tokens": max_tokens,
+                "authorizer_config": authorizer_config,
+                "network_mode": network_mode,
+                "vpc_subnet_ids": vpc_subnet_ids,
+                "vpc_security_group_ids": vpc_security_group_ids,
+                "idle_timeout": idle_timeout,
+                "max_lifetime": max_lifetime,
+                "memory_arn": primary_memory_arn,
+                "memory_retrieval_config": primary_memory_retrieval_config,
+                "tags": resolved_tags if resolved_tags else None,
+                "region": region,
+                "provider": provider,
+                "litellm_api_key_arn": litellm_cp_arn,
+                "litellm_api_base": base_url,
+                "additional_params": harness_additional_params(guardrail_block),
+            },
+        )).raw
 
         harness_id = response.get("harnessId", "")
         harness_arn = response.get("arn") or response.get("harnessArn", "")
@@ -3323,28 +3323,29 @@ def _update_harness_background(
         ))
         db.commit()
 
-        response = update_harness_api(
-            harness_id=harness_id,
-            execution_role_arn=execution_role_arn,
-            model_id=model_id,
-            system_prompt=system_prompt,
-            tools=harness_tools if harness_tools else None,
-            max_iterations=max_iterations,
-            max_tokens=max_tokens,
-            authorizer_config=authorizer_config,
-            network_mode=network_mode,
-            vpc_subnet_ids=vpc_subnet_ids,
-            vpc_security_group_ids=vpc_security_group_ids,
-            idle_timeout=idle_timeout,
-            max_lifetime=max_lifetime,
-            memory_arn=primary_memory_arn,
-            memory_retrieval_config=primary_memory_retrieval_config,
-            region=region,
-            provider=provider,
-            litellm_api_key_arn=litellm_cp_arn,
-            litellm_api_base=base_url,
-            additional_params=harness_additional_params(guardrail_block),
-        )
+        _backend, _backend_ref = backend_for(agent)
+        response = _backend.update(_backend_ref, AgentSpec(
+            options={
+                "execution_role_arn": execution_role_arn,
+                "model_id": model_id,
+                "system_prompt": system_prompt,
+                "tools": harness_tools if harness_tools else None,
+                "max_iterations": max_iterations,
+                "max_tokens": max_tokens,
+                "authorizer_config": authorizer_config,
+                "network_mode": network_mode,
+                "vpc_subnet_ids": vpc_subnet_ids,
+                "vpc_security_group_ids": vpc_security_group_ids,
+                "idle_timeout": idle_timeout,
+                "max_lifetime": max_lifetime,
+                "memory_arn": primary_memory_arn,
+                "memory_retrieval_config": primary_memory_retrieval_config,
+                "provider": provider,
+                "litellm_api_key_arn": litellm_cp_arn,
+                "litellm_api_base": base_url,
+                "additional_params": harness_additional_params(guardrail_block),
+            },
+        )).raw
 
         harness_status = response.get("status", "UPDATING")
         agent.status = "READY" if harness_status == "READY" else harness_status
@@ -3589,7 +3590,8 @@ def get_agent_status(
     # Harness agents: poll harness status via get_harness
     if agent.harness_id and agent.source == "harness":
         try:
-            harness = get_harness_api(agent.harness_id, agent.region)
+            _backend, _backend_ref = backend_for(agent)
+            harness = _backend.status(_backend_ref).raw
             agent.status = harness.get("status", agent.status)
             agent.arn = harness.get("arn") or harness.get("harnessArn") or agent.arn
             agent.last_refreshed_at = datetime.utcnow()
@@ -3644,7 +3646,8 @@ def get_agent_status(
     if agent.runtime_id and agent.source == "deploy":
         # Check runtime status
         try:
-            rt = get_runtime(agent.runtime_id, agent.region)
+            _backend, _backend_ref = backend_for(agent)
+            rt = _backend.status(_backend_ref).raw
             agent.status = rt.get("status", agent.status)
             agent.status_reason = rt.get("failureReason")
             agent.arn = rt.get("agentRuntimeArn", agent.arn)
@@ -3818,6 +3821,7 @@ def delete_agent(
     _runtime_id = agent.runtime_id
     _endpoint_name = agent.endpoint_name
     _region = agent.region
+    _backend, _backend_ref = backend_for(agent)
     _secret_arn = config_map.get("COGNITO_CLIENT_SECRET_ARN")
     if _secret_arn and not _owns_agent_secret(agent, _secret_arn):
         logger.warning("Skipping delete of secret not owned by agent %s", agent.id)
@@ -3836,7 +3840,7 @@ def delete_agent(
 
     if agent.source == "harness" and _harness_id:
         try:
-            delete_harness_api(_harness_id, _region)
+            _backend.delete(_backend_ref)
         except Exception as e:
             logger.warning("Failed to delete harness %s: %s", _harness_id, e)
         if _runtime_id:
@@ -3854,7 +3858,7 @@ def delete_agent(
                 logger.warning("Failed to delete endpoint %s: %s", _endpoint_name, e)
 
         try:
-            delete_runtime(_runtime_id, _region)
+            _backend.delete(_backend_ref)
         except Exception as e:
             logger.warning("Failed to delete runtime %s: %s", _runtime_id, e)
 
@@ -4010,7 +4014,8 @@ def refresh_agent(agent_id: int, user: UserInfo = Depends(require_scopes("agent:
     # Harness agents: refresh via get_harness
     if agent.harness_id and agent.source == "harness":
         try:
-            harness = get_harness_api(agent.harness_id, agent.region)
+            _backend, _backend_ref = backend_for(agent)
+            harness = _backend.status(_backend_ref).raw
             agent.status = harness.get("status", agent.status)
             agent.arn = harness.get("arn") or harness.get("harnessArn") or agent.arn
             agent.last_refreshed_at = datetime.utcnow()
@@ -4148,13 +4153,14 @@ def redeploy_agent_endpoint(agent_id: int, user: UserInfo = Depends(require_scop
         env_vars = other_env_vars | _config_json_env_var(config_json, other_env_vars, artifact_bucket, artifact_key, agent.region)
 
     try:
-        response = update_runtime(
-            runtime_id=agent.runtime_id,
-            env_vars=env_vars if env_vars else None,
-            artifact_bucket=artifact_bucket,
-            artifact_prefix=artifact_key,
-            region=agent.region,
-        )
+        _backend, _backend_ref = backend_for(agent)
+        response = _backend.update(_backend_ref, AgentSpec(
+            options={
+                "env_vars": env_vars if env_vars else None,
+                "artifact_bucket": artifact_bucket,
+                "artifact_prefix": artifact_key,
+            },
+        )).raw
         agent.deployment_status = "deployed"
         agent.status = response.get("status", "ACTIVE")
         agent.deployed_at = datetime.utcnow()
@@ -4940,7 +4946,8 @@ def patch_agent(
         agent.description = request.description
         if agent.runtime_id and agent.source == "deploy":
             try:
-                update_runtime(agent.runtime_id, description=request.description or "")
+                _backend, _backend_ref = backend_for(agent)
+                _backend.update(_backend_ref, AgentSpec(description=request.description or ""))
             except Exception:
                 logger.warning("Failed to propagate description to AgentCore for agent %s", agent_id, exc_info=True)
     if "model_id" in request.model_fields_set and request.model_id is not None:

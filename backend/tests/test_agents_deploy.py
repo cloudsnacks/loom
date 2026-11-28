@@ -1,3 +1,4 @@
+# Modified by cloudsnacks (FORK_PATCHES.md): lifecycle patches target app.backends.agentcore.
 """Tests for agent deployment endpoints and extended agent router functionality."""
 import unittest
 from unittest.mock import patch, MagicMock
@@ -85,7 +86,7 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(data["protocol"], "HTTP")
         self.assertIsNone(data["deployment_status"])
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_agent_creates_deploying_record(
         self, mock_build_artifact, mock_create_runtime
@@ -121,7 +122,7 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(agent.runtime_id, "rt-new")
         self.assertIsNotNone(agent.execution_role_arn)
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_agent_defaults_to_strands_framework(
         self, mock_build_artifact, mock_create_runtime
@@ -153,7 +154,7 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(agent.agent_framework, "strands")
         mock_build_artifact.assert_called_once_with(agent.region, agent_framework="strands")
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_agent_with_adk_framework(
         self, mock_build_artifact, mock_create_runtime
@@ -187,7 +188,7 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(agent.agent_framework, "adk")
         mock_build_artifact.assert_called_once_with(agent.region, agent_framework="adk")
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_agent_success_updates_status(
         self, mock_build_artifact, mock_create_runtime
@@ -222,7 +223,7 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(agent.status, "ACTIVE")
         self.assertIsNotNone(agent.deployed_at)
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_agent_failure_sets_failed_status(
         self, mock_build_artifact, mock_create_runtime
@@ -251,8 +252,8 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(agent.deployment_status, "failed")
         self.assertEqual(agent.status, "FAILED")
 
-    @patch("app.routers.agents.update_runtime")
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.update_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_redeploy_agent(
         self, mock_build_artifact, mock_create_runtime, mock_update_runtime
@@ -309,7 +310,7 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("Only deployed agents", response.json()["detail"])
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_get_config(self, mock_build_artifact, mock_create_runtime):
         """Test GET /api/agents/{id}/config returns config entries."""
@@ -339,7 +340,7 @@ class TestAgentsDeployRouter(unittest.TestCase):
         keys = {entry["key"] for entry in data}
         self.assertIn("AGENT_CONFIG_JSON", keys)
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_update_config(self, mock_build_artifact, mock_create_runtime):
         """Test PUT /api/agents/{id}/config updates and adds config entries."""
@@ -373,8 +374,8 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(config_map["AGENT_SYSTEM_PROMPT"], "new prompt")
         self.assertEqual(config_map["NEW_KEY"], "added")
 
-    @patch("app.routers.agents.delete_runtime")
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.delete_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_delete_deployed_agent_cleans_up(
         self, mock_build_artifact, mock_create_runtime, mock_delete_rt
@@ -404,8 +405,8 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         mock_delete_rt.assert_not_called()
 
-    @patch("app.routers.agents.delete_runtime")
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.delete_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_delete_deployed_agent_with_cleanup_aws(
         self, mock_build_artifact, mock_create_runtime, mock_delete_rt
@@ -502,8 +503,8 @@ class TestAgentsDeployRouter(unittest.TestCase):
     # -------------------------------------------------------------------
     # New endpoint tests
     # -------------------------------------------------------------------
-    @patch("app.routers.agents.get_runtime")
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.get_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_status_endpoint_polls_runtime(
         self, mock_build_artifact, mock_create_runtime, mock_get_runtime
@@ -540,10 +541,10 @@ class TestAgentsDeployRouter(unittest.TestCase):
         data = response.json()
         self.assertEqual(data["status"], "READY")
 
-    @patch("app.routers.agents.get_runtime")
-    @patch("app.routers.agents.delete_runtime")
+    @patch("app.backends.agentcore.deployment_service.get_runtime")
+    @patch("app.backends.agentcore.deployment_service.delete_runtime")
     @patch("app.routers.agents.delete_runtime_endpoint")
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_status_returns_404_when_deleting_agent_runtime_gone(
         self, mock_build_artifact, mock_create_runtime,
@@ -623,7 +624,7 @@ class TestAgentsDeployRouter(unittest.TestCase):
     # -------------------------------------------------------------------
     # MCP server integration tests
     # -------------------------------------------------------------------
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_agent_with_mcp_servers(
         self, mock_build_artifact, mock_create_runtime
@@ -674,7 +675,7 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertNotIn("auth", mcp_configs[0])
 
     @patch("app.routers.agents.create_oauth2_credential_provider")
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_agent_with_oauth2_mcp_server(
         self, mock_build_artifact, mock_create_runtime, mock_create_cp
@@ -758,7 +759,7 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("MCP server IDs not found", response.json()["detail"])
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_agent_with_mcp_server_auto_grants_access(
         self, mock_build_artifact, mock_create_runtime
@@ -821,7 +822,7 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(new_access.access_level, "all_tools")
         self.assertIsNone(new_access.allowed_tool_names)
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_agent_with_mcp_server_no_existing_rules_no_autogrant(
         self, mock_build_artifact, mock_create_runtime
@@ -872,7 +873,7 @@ class TestAgentsDeployRouter(unittest.TestCase):
         ).count()
         self.assertEqual(access_count, 0)
 
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     def test_deploy_agent_with_a2a_agent_auto_grants_access(
         self, mock_build_artifact, mock_create_runtime
@@ -936,8 +937,8 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(new_access.access_level, "all_skills")
         self.assertIsNone(new_access.allowed_skill_ids)
 
-    @patch("app.routers.agents.get_runtime")
-    @patch("app.routers.agents.create_runtime")
+    @patch("app.backends.agentcore.deployment_service.get_runtime")
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")
     @patch("app.services.registry.get_registry_client")
     def test_status_endpoint_auto_registers_agent_in_registry(
