@@ -32,6 +32,9 @@ sync. We merge, never rebase.
 | `backend/app/models/agent.py` | `backend` and `backend_ref` columns: which backend an agent runs on, and its reference there | Yes, with `app/backends/` |
 | `backend/app/db.py` | The two columns in `_migrate_add_columns`, so existing databases get them (`backend` defaults to `agentcore`) | Yes, with `app/backends/` |
 | `backend/app/main.py` | Registers `routers/backends.py` (`GET /api/backends`, `GET /api/agents/{id}/backend`) | Yes, with `app/backends/` |
+| `backend/app/routers/invocations.py` | Invokes and resumes agents through `backend_for(agent).invoke` instead of `invoke_agent`, `invoke_harness_stream` and `resume_harness_stream` | Yes, with `app/backends/` |
+| `backend/app/routers/evaluations.py` | Test-case runs invoke the agent through its backend | Yes, with `app/backends/` |
+| `backend/tests/test_invocations.py`, `test_evaluations.py`, `test_auth.py`, `test_guardrails.py`, `test_model_selection.py` | Patch targets only: the routers no longer import `invoke_agent` or `invoke_harness_stream`, so the mocks patch `app.backends.agentcore.agentcore_service` and `harness_service`. A new upstream test that patches the old router names fails with `AttributeError`; retarget it the same way | Yes, with `app/backends/` |
 
 ## New files
 

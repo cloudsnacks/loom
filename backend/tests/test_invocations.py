@@ -1,3 +1,4 @@
+# Modified by cloudsnacks (FORK_PATCHES.md): invoke patches target app.backends.agentcore.
 """Tests for agent invocation endpoints."""
 import json
 import time
@@ -75,7 +76,7 @@ class TestInvocationsRouter(unittest.TestCase):
     @patch("app.routers.invocations.parse_agent_start_time")
     @patch("app.routers.invocations.compute_cold_start")
     @patch("app.routers.invocations.derive_log_group")
-    @patch("app.routers.invocations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     @patch("app.routers.invocations.compute_client_duration")
     def test_invoke_agent_success(self, mock_compute_duration, mock_invoke, mock_derive_log_group,
                                   mock_compute_cold_start, mock_parse_agent_start, mock_get_log_events):
@@ -125,7 +126,7 @@ class TestInvocationsRouter(unittest.TestCase):
     @patch("app.routers.invocations.parse_agent_start_time", return_value=None)
     @patch("app.routers.invocations.compute_cold_start")
     @patch("app.routers.invocations.derive_log_group")
-    @patch("app.routers.invocations.invoke_harness_stream")
+    @patch("app.backends.agentcore.harness_service.invoke_harness_stream")
     @patch("app.routers.invocations.compute_client_duration", return_value=100.0)
     def test_harness_api_key_connector_injects_user_authorization_header(
         self,
@@ -206,7 +207,7 @@ class TestInvocationsRouter(unittest.TestCase):
     @patch("app.routers.invocations.parse_agent_start_time", return_value=None)
     @patch("app.routers.invocations.compute_cold_start")
     @patch("app.routers.invocations.derive_log_group")
-    @patch("app.routers.invocations.invoke_harness_stream")
+    @patch("app.backends.agentcore.harness_service.invoke_harness_stream")
     @patch("app.routers.invocations.compute_client_duration", return_value=100.0)
     def test_harness_oauth2_token_not_minted_for_a_reused_server_name(
         self,
@@ -309,7 +310,7 @@ class TestInvocationsRouter(unittest.TestCase):
     @patch("app.routers.invocations.parse_agent_start_time")
     @patch("app.routers.invocations.compute_cold_start")
     @patch("app.routers.invocations.derive_log_group")
-    @patch("app.routers.invocations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     @patch("app.routers.invocations.compute_client_duration")
     def test_invoke_agent_error(self, mock_compute_duration, mock_invoke, mock_derive_log_group,
                                 mock_compute_cold_start, mock_parse_agent_start, mock_get_log_events):
@@ -332,7 +333,7 @@ class TestInvocationsRouter(unittest.TestCase):
     @patch("app.routers.invocations.parse_agent_start_time")
     @patch("app.routers.invocations.compute_cold_start")
     @patch("app.routers.invocations.derive_log_group")
-    @patch("app.routers.invocations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     @patch("app.routers.invocations.compute_client_duration")
     def test_list_sessions(self, mock_compute_duration, mock_invoke, mock_derive_log_group,
                           mock_compute_cold_start, mock_parse_agent_start, mock_get_log_events):
@@ -423,7 +424,7 @@ class TestInvocationsRouter(unittest.TestCase):
     @patch("app.routers.invocations.parse_agent_start_time")
     @patch("app.routers.invocations.compute_cold_start")
     @patch("app.routers.invocations.derive_log_group")
-    @patch("app.routers.invocations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     @patch("app.routers.invocations.compute_client_duration")
     def test_get_session(self, mock_compute_duration, mock_invoke, mock_derive_log_group,
                         mock_compute_cold_start, mock_parse_agent_start, mock_get_log_events):
@@ -469,7 +470,7 @@ class TestInvocationsRouter(unittest.TestCase):
     @patch("app.routers.invocations.parse_agent_start_time")
     @patch("app.routers.invocations.compute_cold_start")
     @patch("app.routers.invocations.derive_log_group")
-    @patch("app.routers.invocations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     @patch("app.routers.invocations.compute_client_duration")
     def test_invoke_agent_with_cold_start_latency(self, mock_compute_duration, mock_invoke, mock_derive_log_group,
                                                   mock_compute_cold_start, mock_parse_agent_start, mock_get_log_events):
@@ -515,7 +516,7 @@ class TestInvocationsRouter(unittest.TestCase):
     @patch("app.routers.invocations.parse_agent_start_time")
     @patch("app.routers.invocations.compute_cold_start")
     @patch("app.routers.invocations.derive_log_group")
-    @patch("app.routers.invocations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     @patch("app.routers.invocations.compute_client_duration")
     def test_invoke_stores_content(self, mock_compute_duration, mock_invoke, mock_derive_log_group,
                                    mock_compute_cold_start, mock_parse_agent_start, mock_get_log_events):

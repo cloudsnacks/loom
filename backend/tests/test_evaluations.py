@@ -1,3 +1,4 @@
+# Modified by cloudsnacks (FORK_PATCHES.md): invoke patches target app.backends.agentcore.
 """Tests for the read-only AgentCore Evaluations service and router."""
 
 import json
@@ -1210,7 +1211,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         resp = self.client.post(f"/api/agents/{self.agent.id}/evaluations/test-cases/{created['id']}/run")
         self.assertEqual(resp.status_code, 403)
 
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_run_invokes_agent_then_evaluates_the_session(self, mock_invoke):
         mock_invoke.return_value = iter([
             {"type": "text", "content": "Hel"},
@@ -1251,7 +1252,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         self.assertIsNotNone(updated["last_batch_evaluation_id"])
         self.assertIsNotNone(updated["last_run_at"])
 
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_run_invoke_failure_ends_the_run_as_error(self, mock_invoke):
         # The agent is invoked in the background now, so a failure there
         # can't 502 the (already-sent) /run response — it just means the run
@@ -1266,7 +1267,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         self.assertEqual(last_run["status"], "ERROR")
         self.assertIn("runtime unreachable", last_run["errors"][0])
 
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_run_with_no_scores_from_any_evaluator_is_error_not_a_502(self, mock_invoke):
         # On-demand evaluation never raises up to the endpoint for a scoring
         # failure — a per-evaluator error (or every evaluator failing) just
@@ -1298,7 +1299,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         created = self._create_test_case(model_id="anthropic.claude-3-5-sonnet")
         self.assertEqual(created["model_id"], "anthropic.claude-3-5-sonnet")
 
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_run_passes_model_override_to_invoke(self, mock_invoke):
         mock_invoke.return_value = iter([])
         created = self._create_test_case(model_id="anthropic.claude-3-5-sonnet")
@@ -1306,7 +1307,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(mock_invoke.call_args.kwargs["runtime_model_id"], "anthropic.claude-3-5-sonnet")
 
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_model_override_outside_allowed_models_is_refused(self, mock_invoke):
         # Same rule as /invoke: a model override must be in the agent's
         # allowed_model_ids. Refused on save, and again at run time for a
@@ -1335,7 +1336,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         created = self._create_test_case(pass_threshold=0.9)
         self.assertEqual(created["pass_threshold"], 0.9)
 
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_run_without_authorizer_passes_no_access_token(self, mock_invoke):
         mock_invoke.return_value = iter([])
         created = self._create_test_case()
@@ -1343,7 +1344,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIsNone(mock_invoke.call_args.kwargs["access_token"])
 
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_run_with_authorizer_forwards_caller_bearer_token(self, mock_invoke):
         self.agent.set_authorizer_config({"type": "cognito", "pool_id": "us-east-1_test"})
         self.session.commit()
@@ -1357,7 +1358,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         self.assertEqual(mock_invoke.call_args.kwargs["access_token"], "my-test-token")
 
     @patch("app.routers.evaluations.get_cognito_token")
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_run_with_authorizer_falls_back_to_agent_m2m_credentials(self, mock_invoke, mock_token):
         self.agent.set_authorizer_config({"type": "cognito", "pool_id": "us-east-1_test"})
         self.session.commit()
@@ -1375,7 +1376,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(mock_invoke.call_args.kwargs["access_token"], "m2m-token")
 
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_rescore_reuses_session_without_invoking_agent(self, mock_invoke):
         created = self._create_test_case()
         first = self.client.post(f"/api/agents/{self.agent.id}/evaluations/test-cases/{created['id']}/run")
@@ -1411,7 +1412,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         self.assertEqual(resp.json(), {"status": None, "scores": [], "errors": [], "session_id": None,
                                        "evaluation_mode": None, "batch_job_id": None})
 
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_last_run_returns_status_and_scores(self, mock_invoke):
         mock_invoke.return_value = iter([])
         with patch(
@@ -1427,7 +1428,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         self.assertEqual(resp.json()["scores"][0]["evaluator"], "Builtin.Helpfulness")
         self.assertTrue(resp.json()["session_id"])
 
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_run_ends_as_error_when_spans_never_show_up(self, mock_invoke):
         mock_invoke.return_value = iter([])
         with patch("app.routers.evaluations.evals.wait_for_session_spans", return_value=[]) as mock_wait:
@@ -1507,7 +1508,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         for target, kwargs in (
             ("app.routers.evaluations.evals.wait_for_session_spans", {"side_effect": self._agent_spans}),
             ("app.routers.evaluations.evals.run_batch_evaluation", {"side_effect": self._batch_outcomes}),
-            ("app.routers.evaluations.invoke_agent", {"side_effect": lambda **_: iter([{"type": "text", "content": "Hi"}])}),
+            ("app.backends.agentcore.agentcore_service.invoke_agent", {"side_effect": lambda **_: iter([{"type": "text", "content": "Hi"}])}),
             ("app.routers.evaluations.boto3.client", {}),
         ):
             patcher = patch(target, **kwargs)
@@ -1589,7 +1590,7 @@ class TestEvaluationTestCases(unittest.TestCase):
                 return [{"scope": {"name": "opentelemetry.instrumentation.starlette"}}]
             return self._agent_spans()
 
-        with patch("app.routers.evaluations.invoke_agent", side_effect=invoke), \
+        with patch("app.backends.agentcore.agentcore_service.invoke_agent", side_effect=invoke), \
              patch("app.routers.evaluations.evals.wait_for_session_spans", side_effect=spans):
             self.client.post(f"{base}/run-all")
 
@@ -1759,7 +1760,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         self.wait_patcher.stop()
         with patch("app.routers.evaluations.evals.wait_for_session_spans", side_effect=spans_then_stop), \
              patch("app.routers.evaluations.evals.run_on_demand_evaluation") as mock_evaluate, \
-             patch("app.routers.evaluations.invoke_agent", return_value=iter([{"type": "text", "content": "Hi"}])):
+             patch("app.backends.agentcore.agentcore_service.invoke_agent", return_value=iter([{"type": "text", "content": "Hi"}])):
             self.client.post(f"/api/agents/{self.agent.id}/evaluations/test-cases/{tc['id']}/run")
         self.wait_patcher.start()
         self.assertEqual(stops, {"checked_before": False, "checked_after": True})
@@ -1779,7 +1780,7 @@ class TestEvaluationTestCases(unittest.TestCase):
                      "level": None}], []
 
         with patch("app.routers.evaluations.evals.run_on_demand_evaluation", side_effect=evaluate_then_stop), \
-             patch("app.routers.evaluations.invoke_agent", return_value=iter([{"type": "text", "content": "Hi"}])):
+             patch("app.backends.agentcore.agentcore_service.invoke_agent", return_value=iter([{"type": "text", "content": "Hi"}])):
             self.client.post(f"/api/agents/{self.agent.id}/evaluations/test-cases/{tc['id']}/run")
         last = self.client.get(f"/api/agents/{self.agent.id}/evaluations/test-cases/{tc['id']}/last-run").json()
         self.assertEqual((last["status"], last["scores"]), ("STOPPED", []))
@@ -1806,7 +1807,7 @@ class TestEvaluationTestCases(unittest.TestCase):
                 self.session.commit()
             return self._agent_spans()
 
-        with patch("app.routers.evaluations.invoke_agent", side_effect=invoke), \
+        with patch("app.backends.agentcore.agentcore_service.invoke_agent", side_effect=invoke), \
              patch("app.routers.evaluations.evals.wait_for_session_spans", side_effect=spans):
             self.client.post(f"{base}/run-all")
         runs = {tc["name"]: self.client.get(f"{base}/{tc['id']}/last-run").json() for tc in (keep, stop)}
@@ -1916,7 +1917,7 @@ class TestExecuteRun(unittest.TestCase):
         mock_on_demand.assert_not_called()
         mock_batch.assert_not_called()
 
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_invoke_failure_ends_as_error_without_waiting_for_spans(self, mock_invoke):
         mock_invoke.side_effect = Exception("runtime unreachable")
         from app.routers.evaluations import _execute_run
@@ -1943,7 +1944,7 @@ class TestExecuteRun(unittest.TestCase):
 
     @patch("app.routers.evaluations.evals.run_batch_evaluation")
     @patch("app.routers.evaluations.evals.wait_for_session_spans")
-    @patch("app.routers.evaluations.invoke_agent")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_batch_runs_refuse_a_caller_outside_the_agents_group(self, mock_invoke, mock_wait, mock_batch):
         from app.routers.evaluations import _execute_batch_runs
         self.agent.tags = json.dumps({"loom:group": "strategics"})  # not the caller's group

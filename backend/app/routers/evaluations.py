@@ -40,7 +40,9 @@ from app.models.session import InvocationSession
 from app.routers.agents import derive_log_group
 from app.routers.utils import assert_trace_session_readable, get_agent_or_404, readable_session_ids
 from app.services import evaluations as evals
-from app.services.agentcore import invoke_agent
+# Modified by cloudsnacks (FORK_PATCHES.md): test cases invoke the agent
+# through its backend (app.backends).
+from app.backends import AgentBackend, BackendRef, InvokeRequest, backend_for
 from app.services.cognito import get_cognito_token
 from app.services.otel import fetch_otel_events, parse_otel_trace_detail
 from app.services.secrets import get_secret
@@ -583,7 +585,7 @@ def _evaluator_set(tc: EvaluationTestCase) -> tuple[str, ...]:
     return tuple(sorted(set(tc.get_evaluator_ids())))
 
 
-def _invoke_text(arn: str, region: str, session_id: str, prompt: str, model_id: str | None,
+def _invoke_text(backend: AgentBackend, ref: BackendRef, session_id: str, prompt: str, model_id: str | None,
                  access_token: str | None, allowed_model_ids: list[str]) -> tuple[str | None, str | None]:
     """Invoke the agent. Returns (response text, error).
 
@@ -593,10 +595,10 @@ def _invoke_text(arn: str, region: str, session_id: str, prompt: str, model_id: 
     if (refused := _model_not_allowed(model_id, allowed_model_ids)):
         return None, refused
     try:
-        chunks = list(invoke_agent(
-            arn=arn, qualifier="DEFAULT", session_id=session_id, prompt=prompt, region=region,
-            runtime_model_id=model_id, access_token=access_token,
-        ))
+        chunks = list(backend.invoke(ref, InvokeRequest(
+            session_id=session_id, prompt=prompt, access_token=access_token,
+            options={"runtime_model_id": model_id},
+        )))
     except Exception as exc:
         return None, str(exc)
     return "".join(c.get("content", "") for c in chunks if c.get("type") == "text") or None, None
@@ -763,7 +765,8 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
                        tcs[runs[run_id].test_case_id].model_id, prompt)
             for run_id, prompt in items if run_id in runs and runs[run_id].test_case_id in tcs
         ]
-        arn, region, agent_name, allowed_models = agent.arn, agent.region, agent.name, agent.get_allowed_model_ids()
+        region, agent_name, allowed_models = agent.region, agent.name, agent.get_allowed_model_ids()
+        backend, backend_ref = backend_for(agent)
         log_group = derive_log_group(agent.runtime_id, "DEFAULT")
         _warm_boto3_clients(region)
 
@@ -774,7 +777,7 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
                 if item.prompt is not None:
                     rows[item.run_id].status = "INVOKING"
             db.commit()
-            invoked = {i.run_id: pool.submit(_invoke_text, arn, region, i.session_id, i.prompt, i.model_id,
+            invoked = {i.run_id: pool.submit(_invoke_text, backend, backend_ref, i.session_id, i.prompt, i.model_id,
                                              access_token, allowed_models)
                        for i in work if i.prompt is not None}
             rows = _existing_runs(db, work)
@@ -915,7 +918,7 @@ def _execute_run(run_id: int, test_case_id: int, agent_id: int, session_id: str,
                 return
             run.status = "INVOKING"
             db.commit()
-            response, error = _invoke_text(agent.arn, agent.region, session_id, prompt, model_id, access_token,
+            response, error = _invoke_text(*backend_for(agent), session_id, prompt, model_id, access_token,
                                            agent.get_allowed_model_ids())
             if stopped():
                 return

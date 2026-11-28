@@ -191,6 +191,20 @@ class TestAgentCoreBackend(unittest.TestCase):
             actor_id=None, access_token=None, user_access_token=None, max_tokens=5,
         )
 
+    @patch("app.backends.agentcore.harness_service.resume_harness_stream")
+    def test_invoke_harness_with_tool_result_resumes(self, resume_harness_stream: MagicMock) -> None:
+        resume_harness_stream.return_value = iter([])
+        ref = BackendRef("agentcore", {"arn": HARNESS_ARN, "harness_id": "h-1", "region": "us-east-1"})
+        options = {
+            "tool_use_id": "t1", "tool_name": "approve", "tool_input": {"a": 1},
+            "tool_result_content": "{}", "tool_result_status": "success", "tools": None,
+        }
+        list(self.backend.invoke(ref, InvokeRequest(session_id="s1", prompt="", actor_id="u1", options=options)))
+        resume_harness_stream.assert_called_once_with(
+            harness_arn=HARNESS_ARN, session_id="s1", region="us-east-1",
+            access_token=None, actor_id="u1", user_access_token=None, **options,
+        )
+
     def test_invoke_needs_arn(self) -> None:
         with self.assertRaises(BackendError):
             self.backend.invoke(BackendRef("agentcore", {"region": "us-east-1"}), InvokeRequest("s", "p"))
