@@ -15,10 +15,12 @@ from __future__ import annotations
 from typing import Any, Iterator
 
 from app.backends.base import (
+    AgentSpec,
     BackendError,
     BackendRef,
     Capabilities,
     Capability,
+    Deployment,
     DeploymentState,
     DeploymentStatus,
     InvokeRequest,
@@ -63,16 +65,15 @@ class AgentCoreBackend:
             raise BackendError("AgentCore reference has no region")
         return region
 
-    def status(self, ref: BackendRef) -> DeploymentStatus:
-        region = self._region(ref)
-        harness_id = ref.get("harness_id")
-        if harness_id:
-            raw = harness_service.get_harness(harness_id, region)
-        else:
-            runtime_id = ref.get("runtime_id")
-            if not runtime_id:
-                raise BackendError("AgentCore reference has neither runtime_id nor harness_id")
-            raw = deployment_service.get_runtime(runtime_id, region)
+    @staticmethod
+    def _runtime_id(ref: BackendRef) -> str:
+        runtime_id = ref.get("runtime_id")
+        if not runtime_id:
+            raise BackendError("AgentCore reference has neither runtime_id nor harness_id")
+        return runtime_id
+
+    @staticmethod
+    def _status_of(raw: dict[str, Any]) -> DeploymentStatus:
         native = raw.get("status")
         return DeploymentStatus(
             state=map_state(native),
@@ -80,6 +81,49 @@ class AgentCoreBackend:
             reason=raw.get("failureReason") or raw.get("statusReason"),
             raw=raw,
         )
+
+    def deploy(self, spec: AgentSpec) -> Deployment:
+        region = spec.options.get("region")
+        if spec.managed:
+            raw = harness_service.create_harness(name=spec.name, **spec.options)
+            data = {"arn": raw.get("arn") or raw.get("harnessArn"), "harness_id": raw.get("harnessId")}
+        else:
+            raw = deployment_service.create_runtime(name=spec.name, description=spec.description, **spec.options)
+            data = {"arn": raw.get("agentRuntimeArn"), "runtime_id": raw.get("agentRuntimeId")}
+        data["region"] = region
+        ref = BackendRef(self.kind, {k: v for k, v in data.items() if v})
+        return Deployment(ref=ref, status=self._status_of(raw), raw=raw)
+
+    def update(self, ref: BackendRef, spec: AgentSpec) -> Deployment:
+        region = self._region(ref)
+        harness_id = ref.get("harness_id")
+        if harness_id:
+            raw = harness_service.update_harness(harness_id=harness_id, region=region, **spec.options)
+        else:
+            raw = deployment_service.update_runtime(
+                runtime_id=self._runtime_id(ref),
+                description=spec.description,
+                region=region,
+                **spec.options,
+            )
+        return Deployment(ref=ref, status=self._status_of(raw), raw=raw)
+
+    def status(self, ref: BackendRef) -> DeploymentStatus:
+        region = self._region(ref)
+        harness_id = ref.get("harness_id")
+        if harness_id:
+            raw = harness_service.get_harness(harness_id, region)
+        else:
+            raw = deployment_service.get_runtime(self._runtime_id(ref), region)
+        return self._status_of(raw)
+
+    def delete(self, ref: BackendRef) -> None:
+        region = self._region(ref)
+        harness_id = ref.get("harness_id")
+        if harness_id:
+            harness_service.delete_harness(harness_id, region)
+        else:
+            deployment_service.delete_runtime(self._runtime_id(ref), region)
 
     def invoke(self, ref: BackendRef, request: InvokeRequest) -> Iterator[dict[str, Any]]:
         region = self._region(ref)

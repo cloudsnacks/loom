@@ -36,14 +36,16 @@ sync. We merge, never rebase.
 | `frontend/src/main.tsx` | Imports `@/extensions/installed` before the app renders and sets the document title from branding | Yes, with `src/extensions/` |
 | `frontend/vite.config.ts` | `LOOM_EXTENSIONS_ENTRY` replaces `src/extensions/installed.ts` with a build's own module | Yes, with `src/extensions/` |
 | `backend/app/routers/invocations.py` | Invokes and resumes agents through `backend_for(agent).invoke` instead of `invoke_agent`, `invoke_harness_stream` and `resume_harness_stream` | Yes, with `app/backends/` |
+| `backend/app/routers/agents.py` | Creates, updates, reads and deletes runtimes and harnesses through the agent's backend (`deploy`, `update`, `status`, `delete`) instead of `create_runtime`, `update_runtime`, `get_runtime`, `delete_runtime` and the harness equivalents. The preparation around those calls (IAM, artifacts, credential providers, endpoints) and the delete poll in `_delete_agent_background` are unchanged | Yes, with `app/backends/` |
 | `backend/app/routers/evaluations.py` | Test-case runs invoke the agent through its backend | Yes, with `app/backends/` |
 | `backend/tests/test_invocations.py`, `test_evaluations.py`, `test_auth.py`, `test_guardrails.py`, `test_model_selection.py` | Patch targets only: the routers no longer import `invoke_agent` or `invoke_harness_stream`, so the mocks patch `app.backends.agentcore.agentcore_service` and `harness_service`. A new upstream test that patches the old router names fails with `AttributeError`; retarget it the same way | Yes, with `app/backends/` |
+| `test_agents_deploy.py`, `test_guardrails.py`, `test_harness.py`, `test_tags.py` in `backend/tests/` | Patch targets only, for the lifecycle calls: `app.routers.agents.create_runtime` and friends became `app.backends.agentcore.deployment_service.*` and `harness_service.*` | Yes, with `app/backends/` |
 
 ## New files
 
 | File | What it is |
 |---|---|
-| `backend/app/backends/` | The backend interface (`AgentBackend`, `Capabilities`, `BackendRef`, `InvokeRequest`), the registry with `loom.backends` entry point plugins, and the AgentCore backend over the existing services |
+| `backend/app/backends/` | The backend interface (`AgentBackend`, `Capabilities`, `BackendRef`, `AgentSpec`, `Deployment`, `InvokeRequest`), the registry with `loom.backends` entry point plugins, and the AgentCore backend over the existing services |
 | `backend/app/routers/backends.py` | Lists backends and an agent's backend with their capabilities |
 | `backend/tests/test_backends.py` | Tests for all of the above |
 | `backend/app/plugins.py` | Loads router plugins from the `loom.routers` entry point group |

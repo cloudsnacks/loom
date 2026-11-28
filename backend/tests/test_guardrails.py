@@ -1,4 +1,4 @@
-# Modified by cloudsnacks (FORK_PATCHES.md): invoke patches target app.backends.agentcore.
+# Modified by cloudsnacks (FORK_PATCHES.md): invoke and lifecycle patches target app.backends.agentcore.
 """Tests for Bedrock Guardrails support (issue #17).
 
 Loom is control plane only: it resolves the effective guardrail at deploy
@@ -555,7 +555,7 @@ class TestHarnessDeployGuardrail(_DbTestCase):
             body["guardrail"] = guardrail
         return self.client.post("/api/agents", json=body)
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_harness_deploy_bakes_guardrail(self, mock_create: MagicMock) -> None:
         mock_create.return_value = {"harnessId": "h-1", "arn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:harness/h-1",
                                     "status": "CREATING", "environment": {}}
@@ -569,7 +569,7 @@ class TestHarnessDeployGuardrail(_DbTestCase):
         stored = next(e.value for e in agent.config_entries if e.key == "AGENT_CONFIG_JSON")
         self.assertEqual(json.loads(stored)["guardrail"]["guardrail_id"], "abc123")
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_harness_deploy_rejects_monitor(self, mock_create: MagicMock) -> None:
         resp = self._post({"selection": "custom", "config": _cfg(mode="monitor")})
         self.assertEqual(resp.status_code, 422)
@@ -577,14 +577,14 @@ class TestHarnessDeployGuardrail(_DbTestCase):
         mock_create.assert_not_called()
         self.assertIsNone(self.session.query(Agent).filter(Agent.name == "guarded_harness").first())
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_harness_deploy_rejects_opt_out_of_locked_default(self, mock_create: MagicMock) -> None:
         self._set_default(locked=True)
         resp = self._post({"selection": "none"})
         self.assertEqual(resp.status_code, 422)
         mock_create.assert_not_called()
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     def test_harness_deploy_without_guardrail_unchanged(self, mock_create: MagicMock) -> None:
         mock_create.return_value = {"harnessId": "h-2", "arn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:harness/h-2",
                                     "status": "CREATING", "environment": {}}
@@ -718,7 +718,7 @@ class TestGuardrailDetailsEndpoints(_DbTestCase):
             "role_arn": "arn:aws:iam::123456789012:role/test-role", "guardrail": guardrail,
         }
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     @patch("boto3.client")
     def test_deploy_stores_details_and_response_returns_them(self, mock_client: MagicMock, mock_create: MagicMock) -> None:
         mock_client.return_value.get_guardrail.return_value = _GET_GUARDRAIL_RESPONSE
@@ -734,7 +734,7 @@ class TestGuardrailDetailsEndpoints(_DbTestCase):
         # Loading the agent never calls Bedrock.
         self.assertEqual(mock_client.return_value.get_guardrail.call_count, calls_before)
 
-    @patch("app.routers.agents.create_harness_api")
+    @patch("app.backends.agentcore.harness_service.create_harness")
     @patch("boto3.client")
     def test_deploy_rejects_missing_guardrail_version(self, mock_client: MagicMock, mock_create: MagicMock) -> None:
         mock_client.return_value.get_guardrail.side_effect = ClientError(

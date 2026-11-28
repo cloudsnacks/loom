@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.backends import (
     AgentBackend,
+    AgentSpec,
     BackendError,
     BackendRef,
     BackendRegistry,
@@ -40,7 +41,16 @@ class FakeBackend:
     def capabilities(self) -> Capabilities:
         return Capabilities(frozenset({Capability.INVOKE}))
 
+    def deploy(self, spec):
+        raise NotImplementedError
+
+    def update(self, ref, spec):
+        raise NotImplementedError
+
     def status(self, ref):
+        raise NotImplementedError
+
+    def delete(self, ref):
         raise NotImplementedError
 
     def invoke(self, ref, request):
@@ -164,6 +174,65 @@ class TestAgentCoreBackend(unittest.TestCase):
             self.backend.status(BackendRef("agentcore", {"runtime_id": "x"}))
         with self.assertRaises(BackendError):
             self.backend.status(BackendRef("agentcore", {"region": "us-east-1"}))
+
+    @patch("app.backends.agentcore.deployment_service.create_runtime")
+    def test_deploy_runtime(self, create_runtime: MagicMock) -> None:
+        create_runtime.return_value = {
+            "agentRuntimeArn": RUNTIME_ARN, "agentRuntimeId": "test-abc123", "status": "CREATING",
+        }
+        spec = AgentSpec(name="a", description="d", options={"role_arn": "r", "region": "us-east-1"})
+        deployment = self.backend.deploy(spec)
+        create_runtime.assert_called_once_with(name="a", description="d", role_arn="r", region="us-east-1")
+        self.assertEqual(
+            deployment.ref,
+            BackendRef("agentcore", {"arn": RUNTIME_ARN, "runtime_id": "test-abc123", "region": "us-east-1"}),
+        )
+        self.assertEqual(deployment.status.state, DeploymentState.CREATING)
+        self.assertEqual(deployment.raw, create_runtime.return_value)
+
+    @patch("app.backends.agentcore.harness_service.create_harness")
+    def test_deploy_managed_agent_creates_a_harness(self, create_harness: MagicMock) -> None:
+        create_harness.return_value = {"harnessId": "h-1", "arn": HARNESS_ARN, "status": "READY"}
+        spec = AgentSpec(name="a", managed=True, options={"model_id": "m1", "region": "us-east-1"})
+        deployment = self.backend.deploy(spec)
+        create_harness.assert_called_once_with(name="a", model_id="m1", region="us-east-1")
+        self.assertEqual(
+            deployment.ref,
+            BackendRef("agentcore", {"arn": HARNESS_ARN, "harness_id": "h-1", "region": "us-east-1"}),
+        )
+        self.assertEqual(deployment.status.state, DeploymentState.READY)
+
+    @patch("app.backends.agentcore.deployment_service.update_runtime")
+    def test_update_runtime(self, update_runtime: MagicMock) -> None:
+        update_runtime.return_value = {"status": "UPDATING"}
+        ref = BackendRef("agentcore", {"arn": RUNTIME_ARN, "runtime_id": "test-abc123", "region": "eu-west-1"})
+        deployment = self.backend.update(ref, AgentSpec(description="d", options={"env_vars": {"A": "1"}}))
+        update_runtime.assert_called_once_with(
+            runtime_id="test-abc123", description="d", region="eu-west-1", env_vars={"A": "1"},
+        )
+        self.assertEqual(deployment.ref, ref)
+        self.assertEqual(deployment.status.state, DeploymentState.UPDATING)
+
+    @patch("app.backends.agentcore.harness_service.update_harness")
+    def test_update_harness(self, update_harness: MagicMock) -> None:
+        update_harness.return_value = {"status": "READY"}
+        ref = BackendRef("agentcore", {"arn": HARNESS_ARN, "harness_id": "h-1", "region": "us-east-1"})
+        self.backend.update(ref, AgentSpec(options={"model_id": "m2"}))
+        update_harness.assert_called_once_with(harness_id="h-1", region="us-east-1", model_id="m2")
+
+    @patch("app.backends.agentcore.deployment_service.delete_runtime")
+    def test_delete_runtime(self, delete_runtime: MagicMock) -> None:
+        self.backend.delete(BackendRef("agentcore", {"runtime_id": "test-abc123", "region": "us-east-1"}))
+        delete_runtime.assert_called_once_with("test-abc123", "us-east-1")
+
+    @patch("app.backends.agentcore.harness_service.delete_harness")
+    def test_delete_harness(self, delete_harness: MagicMock) -> None:
+        self.backend.delete(BackendRef("agentcore", {"harness_id": "h-1", "region": "us-east-1"}))
+        delete_harness.assert_called_once_with("h-1", "us-east-1")
+
+    def test_delete_needs_an_id(self) -> None:
+        with self.assertRaises(BackendError):
+            self.backend.delete(BackendRef("agentcore", {"region": "us-east-1"}))
 
     @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_invoke_runtime_passes_options_through(self, invoke_agent: MagicMock) -> None:
