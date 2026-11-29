@@ -20,6 +20,7 @@ from app.backends import (
     Capability,
     DeploymentState,
     InvokeRequest,
+    OptionField,
     UnknownBackendError,
     backend_for,
 )
@@ -58,6 +59,9 @@ class FakeBackend:
 
     def resume(self, ref, request):
         raise NotImplementedError
+
+    def option_fields(self):
+        return (OptionField(name="image", label="Image", required=True, managed=False),)
 
 
 class TestRegistry(unittest.TestCase):
@@ -331,6 +335,11 @@ class TestBackendsRouter(unittest.TestCase):
         self.assertTrue(body["agentcore"]["default"])
         self.assertFalse(body["fake"]["default"])
         self.assertEqual(body["fake"]["capabilities"], ["invoke"])
+        self.assertEqual(body["fake"]["option_fields"], [{
+            "name": "image", "label": "Image", "kind": "text", "help": "", "required": True, "managed": False,
+        }])
+        # A backend that defines no option fields has none.
+        self.assertEqual(body["agentcore"]["option_fields"], [])
 
     def test_new_agent_defaults_to_agentcore(self) -> None:
         agent = self._agent()

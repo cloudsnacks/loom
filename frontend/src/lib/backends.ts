@@ -4,11 +4,24 @@
  * Kept free of React and the API client so it runs under `npm test`.
  */
 
+/** An option the backend asks the create form to show as a field. */
+export interface OptionField {
+  name: string;
+  label: string;
+  /** "list" is one entry per line. */
+  kind: "text" | "list";
+  help: string;
+  required: boolean;
+  /** Only for managed agents (true) or agents with their own code (false); null for both. */
+  managed: boolean | null;
+}
+
 export interface BackendInfo {
   kind: string;
   display_name: string;
   default: boolean;
   capabilities: string[];
+  option_fields?: OptionField[];
 }
 
 export interface AgentBackendInfo {
@@ -29,6 +42,14 @@ export interface BackendAgentForm {
   tags: Record<string, string>;
   /** JSON object of options for the backend; empty for none. */
   optionsJson: string;
+  /** The backend's option fields and what was typed into them, by field name. */
+  fields?: OptionField[];
+  fieldValues?: Record<string, string>;
+}
+
+/** The option fields that apply to the kind of agent being created. */
+export function optionFieldsFor(backend: BackendInfo, managed: boolean): OptionField[] {
+  return (backend.option_fields ?? []).filter((f) => f.managed === null || f.managed === managed);
 }
 
 export interface BackendAgentRequest {
@@ -92,6 +113,22 @@ export function buildBackendAgentRequest(form: BackendAgentForm): BuildResult {
     }
     options = parsed as Record<string, unknown>;
   }
+
+  // Fields first, so what is written as JSON under Advanced wins.
+  const fromFields: Record<string, unknown> = {};
+  for (const field of form.fields ?? []) {
+    const raw = (form.fieldValues?.[field.name] ?? "").trim();
+    if (!raw) {
+      if (field.required && !(options && field.name in options)) {
+        return { ok: false, error: `${field.label} is needed.` };
+      }
+      continue;
+    }
+    fromFields[field.name] = field.kind === "list"
+      ? raw.split("\n").map((line) => line.trim()).filter(Boolean)
+      : raw;
+  }
+  if (Object.keys(fromFields).length > 0) options = { ...fromFields, ...options };
 
   return {
     ok: true,

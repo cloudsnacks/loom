@@ -145,6 +145,25 @@ class InvokeRequest:
 
 
 @dataclass(frozen=True)
+class OptionField:
+    """An entry of ``AgentSpec.options`` that the create form should ask for.
+
+    A backend may define ``option_fields() -> Sequence[OptionField]``. The form
+    renders one input per field and sends what was entered as backend options,
+    so a person does not write them as JSON. ``kind`` is ``text`` or ``list``
+    (one entry per line). ``managed`` limits a field to managed agents
+    (``True``) or to agents with their own code (``False``).
+    """
+
+    name: str
+    label: str
+    kind: str = "text"
+    help: str = ""
+    required: bool = False
+    managed: bool | None = None
+
+
+@dataclass(frozen=True)
 class PendingToolCall:
     """A tool call the agent may not make until a person allows it."""
 

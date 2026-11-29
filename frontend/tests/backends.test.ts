@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import {
   agentKinds,
   buildBackendAgentRequest,
+  optionFieldsFor,
   otherBackends,
   supports,
   unavailableReason,
@@ -75,4 +76,28 @@ test("what the API would refuse is caught first", () => {
   assert.match(error({ optionsJson: "{not json" })!, /valid JSON/);
   assert.match(error({ optionsJson: "[1]" })!, /JSON object/);
   assert.equal(error({}), null);
+});
+
+test("the backend's option fields become backend options", () => {
+  const fields = [
+    { name: "image", label: "Image", kind: "text" as const, help: "", required: true, managed: false },
+    { name: "command", label: "Command", kind: "list" as const, help: "", required: true, managed: false },
+    { name: "args", label: "Arguments", kind: "list" as const, help: "", required: false, managed: false },
+  ];
+  const own = { ...form, managed: false, modelId: "", fields };
+  const built = buildBackendAgentRequest({ ...own, fieldValues: { image: " r/a@sha256:x ", command: "/agent\n--serve\n" } });
+  assert.ok(built.ok);
+  assert.deepEqual(built.request.backend_options, { image: "r/a@sha256:x", command: ["/agent", "--serve"] });
+
+  const missing = buildBackendAgentRequest({ ...own, fieldValues: { image: "r/a@sha256:x" } });
+  assert.ok(!missing.ok && /Command is needed/.test(missing.error));
+
+  // What is written as JSON wins, and satisfies a required field.
+  const json = buildBackendAgentRequest({ ...own, fieldValues: { image: "ignored" }, optionsJson: '{"image": "r/b@sha256:y", "command": ["/b"]}' });
+  assert.ok(json.ok);
+  assert.deepEqual(json.request.backend_options, { image: "r/b@sha256:y", command: ["/b"] });
+
+  const backend = { kind: "kagent", display_name: "kagent", default: false, capabilities: [], option_fields: fields };
+  assert.deepEqual(optionFieldsFor(backend, true), []);
+  assert.equal(optionFieldsFor(backend, false).length, 3);
 });

@@ -51,15 +51,15 @@ sync. We merge, never rebase.
 
 | File | What it is |
 |---|---|
-| `backend/app/backends/` | The backend interface (`AgentBackend`, `Capabilities`, `BackendRef`, `AgentSpec`, `Deployment`, `InvokeRequest`, and `Pause` with `ResumeRequest` for a turn that waits for a person), the registry with `loom.backends` entry point plugins, and the AgentCore backend over the existing services |
-| `backend/app/routers/backends.py` | Lists backends and an agent's backend with their capabilities |
+| `backend/app/backends/` | The backend interface (`AgentBackend`, `Capabilities`, `BackendRef`, `AgentSpec`, `Deployment`, `InvokeRequest`, `Pause` with `ResumeRequest` for a turn that waits for a person, and `OptionField` for options the create form should ask for), the registry with `loom.backends` entry point plugins, and the AgentCore backend over the existing services |
+| `backend/app/routers/backends.py` | Lists backends and an agent's backend with their capabilities and option fields |
 | `backend/tests/test_backends.py` | Tests for all of the above |
 | `backend/app/plugins.py` | Loads router plugins from the `loom.routers` entry point group |
 | `backend/tests/test_plugins.py` | Tests for router plugins |
 | `frontend/src/extensions/` | The frontend extension registry (navigation items with pages, branding, named slots), the `ExtensionSlot` component, and `installed.ts`, the module a build replaces to register its extensions |
 | `frontend/tests/extensions.test.ts` | Tests for the registry |
 | `frontend/src/lib/backends.ts`, `frontend/src/api/backends.ts` | Backends and their capabilities, and the create request for an agent on a non-default backend |
-| `frontend/src/components/BackendAgentForm.tsx` | The form that creates an agent on a non-default backend |
+| `frontend/src/components/BackendAgentForm.tsx` | The form that creates an agent on a non-default backend, with a field for each option the backend asks for |
 | `frontend/tests/backends.test.ts` | Tests for `lib/backends.ts` |
 | `backend/app/backends/agents.py` | Create, status, delete and invoke for an agent on a backend other than AgentCore, through `AgentBackend` only. A `pause` chunk is put to the person through Loom's approval and elicitation events, and the turn continues with `AgentBackend.resume` |
 | `backend/tests/test_backend_agents.py` | Tests for the above, against a recording backend |

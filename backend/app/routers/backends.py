@@ -4,6 +4,8 @@ The frontend reads these to offer a backend when an agent is created and to
 show a capability an agent's backend lacks as unavailable.
 """
 
+from dataclasses import asdict
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -16,11 +18,21 @@ from app.routers.utils import get_agent_or_404
 router = APIRouter(tags=["backends"])
 
 
+class OptionFieldInfo(BaseModel):
+    name: str
+    label: str
+    kind: str
+    help: str
+    required: bool
+    managed: bool | None
+
+
 class BackendInfo(BaseModel):
     kind: str
     display_name: str
     default: bool
     capabilities: list[str]
+    option_fields: list[OptionFieldInfo] = []
 
 
 class AgentBackendInfo(BaseModel):
@@ -38,6 +50,7 @@ def list_backends(user: UserInfo = Depends(require_scopes("agent:read"))) -> lis
             display_name=b.display_name,
             default=b.kind == DEFAULT_BACKEND,
             capabilities=b.capabilities().as_list(),
+            option_fields=[OptionFieldInfo(**asdict(f)) for f in getattr(b, "option_fields", lambda: ())()],
         )
         for b in get_registry().all()
     ]

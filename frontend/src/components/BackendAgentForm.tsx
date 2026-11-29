@@ -4,7 +4,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { ResourceTagFields } from "@/components/ResourceTagFields";
-import { agentKinds, buildBackendAgentRequest, type BackendAgentRequest, type BackendInfo } from "@/lib/backends";
+import { agentKinds, buildBackendAgentRequest, optionFieldsFor, type BackendAgentRequest, type BackendInfo } from "@/lib/backends";
 
 interface BackendAgentFormProps {
   backend: BackendInfo;
@@ -23,13 +23,15 @@ export function BackendAgentForm({ backend, onSubmit, onCancel, groupRestriction
   const [modelId, setModelId] = useState("");
   const [instructions, setInstructions] = useState("");
   const [optionsJson, setOptionsJson] = useState("");
+  const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
+  const fields = optionFieldsFor(backend, managed);
   const [tags, setTags] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const submit = async () => {
     const built = buildBackendAgentRequest({
-      backend: backend.kind, managed, name, description, modelId, instructions, tags, optionsJson,
+      backend: backend.kind, managed, name, description, modelId, instructions, tags, optionsJson, fields, fieldValues,
     });
     if (!built.ok) {
       setError(built.error);
@@ -95,6 +97,22 @@ export function BackendAgentForm({ backend, onSubmit, onCancel, groupRestriction
         <Label htmlFor="backend-agent-instructions" className="text-xs">What should the agent do?</Label>
         <Textarea id="backend-agent-instructions" rows={5} value={instructions} onChange={(e) => setInstructions(e.target.value)} />
       </div>
+
+      {fields.map((field) => {
+        const id = `backend-option-${field.name}`;
+        const set = (value: string) => setFieldValues((current) => ({ ...current, [field.name]: value }));
+        return (
+          <div key={field.name} className="space-y-1.5">
+            <Label htmlFor={id} className="text-xs">{field.label}{field.required ? "" : " (optional)"}</Label>
+            {field.kind === "list" ? (
+              <Textarea id={id} className="font-mono text-xs" rows={2} value={fieldValues[field.name] ?? ""} onChange={(e) => set(e.target.value)} />
+            ) : (
+              <Input id={id} value={fieldValues[field.name] ?? ""} onChange={(e) => set(e.target.value)} />
+            )}
+            {field.help && <p className="text-[11px] text-muted-foreground">{field.help}</p>}
+          </div>
+        );
+      })}
 
       <details>
         <summary className="cursor-pointer text-xs text-muted-foreground">Advanced: options for {backend.display_name}</summary>
