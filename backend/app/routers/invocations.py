@@ -38,6 +38,7 @@ from app.routers.utils import (
 # Modified by cloudsnacks (FORK_PATCHES.md): agents are invoked through their
 # backend (app.backends) instead of the AgentCore services directly.
 from app.backends import InvokeRequest as BackendInvokeRequest, backend_for
+from app.backends import agents as backend_agents
 from app.services.agentcore import invoke_agent_ws
 from app.services.guardrails import (
     GuardrailError,
@@ -1814,7 +1815,14 @@ async def invoke_agent_endpoint(
     approval_policies_payload = _active_approval_policies(db) or None
 
     # Dispatch to harness or standard invoke path
-    if agent.source == "harness" and agent.harness_id:
+    # Modified by cloudsnacks (FORK_PATCHES.md): an agent on another backend first.
+    if backend_agents.is_backend_agent(agent):
+        events = backend_agents.invoke_events(
+            agent, session, invocation, db, client_invoke_time,
+            request_body.prompt, user.actor_id, access_token, user_access_token,
+        )
+        stream_gen = (format_sse_event(event, data) async for event, data in events)
+    elif agent.source == "harness" and agent.harness_id:
         # Convert dynamic MCP connectors to harness tool format
         dynamic_harness_tools: list[dict[str, Any]] | None = None
         if dynamic_mcp_servers:
