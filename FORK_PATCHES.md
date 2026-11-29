@@ -33,6 +33,9 @@ sync. We merge, never rebase.
 | `backend/app/db.py` | The two columns in `_migrate_add_columns`, so existing databases get them (`backend` defaults to `agentcore`) | Yes, with `app/backends/` |
 | `backend/app/main.py` | Registers `routers/backends.py` (`GET /api/backends`, `GET /api/agents/{id}/backend`), and includes router plugins from the `loom.routers` entry point group after Loom's own routers | Yes, with `app/backends/` and `app/plugins.py` |
 | `frontend/src/App.tsx` | Renders what extensions register: their navigation items at the end of each sidebar section, the selected item's page, and the logo and name from branding | Yes, with `src/extensions/` |
+| `frontend/src/pages/AgentListPage.tsx` | When another backend is registered, the new-agent chooser offers it and opens `BackendAgentForm` | Yes, with `app/backends/` |
+| `frontend/src/pages/AgentDetailPage.tsx` | Reads the agent's backend and disables the Evaluations tab, with the reason, when the backend lacks that capability | Yes, with `app/backends/` |
+| `frontend/src/api/types.ts` | `AgentResponse.source` can be `"backend"` | Yes, with `app/backends/` |
 | `frontend/src/main.tsx` | Imports `@/extensions/installed` before the app renders and sets the document title from branding | Yes, with `src/extensions/` |
 | `frontend/vite.config.ts` | `LOOM_EXTENSIONS_ENTRY` replaces `src/extensions/installed.ts` with a build's own module | Yes, with `src/extensions/` |
 | `backend/app/routers/invocations.py` | Invokes and resumes agents through `backend_for(agent).invoke` instead of `invoke_agent`, `invoke_harness_stream` and `resume_harness_stream` | Yes, with `app/backends/` |
@@ -53,5 +56,8 @@ sync. We merge, never rebase.
 | `backend/tests/test_plugins.py` | Tests for router plugins |
 | `frontend/src/extensions/` | The frontend extension registry (navigation items with pages, branding, named slots), the `ExtensionSlot` component, and `installed.ts`, the module a build replaces to register its extensions |
 | `frontend/tests/extensions.test.ts` | Tests for the registry |
+| `frontend/src/lib/backends.ts`, `frontend/src/api/backends.ts` | Backends and their capabilities, and the create request for an agent on a non-default backend |
+| `frontend/src/components/BackendAgentForm.tsx` | The form that creates an agent on a non-default backend |
+| `frontend/tests/backends.test.ts` | Tests for `lib/backends.ts` |
 | `backend/app/backends/agents.py` | Create, status, delete and invoke for an agent on a backend other than AgentCore, through `AgentBackend` only |
 | `backend/tests/test_backend_agents.py` | Tests for the above, against a recording backend |

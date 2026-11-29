@@ -15,6 +15,10 @@ import { MultiSelect } from "@/components/ui/multi-select";
 import { AddFilterDropdown } from "@/components/ui/add-filter-dropdown";
 import { AgentRegistrationForm } from "@/components/AgentRegistrationForm";
 import { AgentWizardChooser } from "@/components/AgentWizardChooser";
+// Modified by cloudsnacks (FORK_PATCHES.md): agents can be created on other backends.
+import { BackendAgentForm } from "@/components/BackendAgentForm";
+import { createBackendAgent, listBackends } from "@/api/backends";
+import { otherBackends, type BackendAgentRequest, type BackendInfo } from "@/lib/backends";
 import { AgentCard } from "@/components/AgentCard";
 import { ViewModeToggle } from "@/components/ViewModeToggle";
 import { StatusPill } from "@/components/StatusPill";
@@ -31,7 +35,7 @@ import { fetchModels } from "@/api/agents";
 import { RegistryStatusBadge } from "@/components/RegistryStatusBadge";
 import type { AgentDeployRequest, AgentHarnessDeployRequest, AgentResponse, ModelOption, TagPolicy } from "@/api/types";
 
-type WizardStage = "closed" | "chooser" | "guided" | "register";
+type WizardStage = "closed" | "chooser" | "guided" | "register" | "backend";
 
 interface AgentListPageProps {
   agents: AgentResponse[];
@@ -61,7 +65,7 @@ export function AgentListPage({
   onDeploy,
   onDeployHarness,
   onSelectAgent,
-  onRefreshAgent: _onRefreshAgent,
+  onRefreshAgent,
   onDelete,
   readOnly,
   groupRestriction,
@@ -74,6 +78,16 @@ export function AgentListPage({
   const { user, browserSessionId, hasScope } = useAuth();
   const [submitting, setSubmitting] = useState(false);
   const [wizardStage, setWizardStage] = useState<WizardStage>("closed");
+  const [backends, setBackends] = useState<BackendInfo[]>([]);
+  const [chosenBackend, setChosenBackend] = useState<BackendInfo | null>(null);
+  useEffect(() => { listBackends().then(setBackends).catch(() => setBackends([])); }, []);
+  const handleCreateOnBackend = async (request: BackendAgentRequest) => {
+    if (user && browserSessionId) trackAction(user.username ?? user.sub, browserSessionId, 'agent', 'deploy', request.name);
+    const created = await createBackendAgent(request);
+    setWizardStage("closed");
+    toast.success(`Agent created on ${chosenBackend?.display_name ?? request.backend}`);
+    onRefreshAgent(created.id);
+  };
   const [exportAgentId, setExportAgentId] = useState<number | undefined>(undefined);
   const [pendingImportJson, setPendingImportJson] = useState<string | undefined>(undefined);
   const [tagPolicies, setTagPolicies] = useState<TagPolicy[]>([]);
@@ -204,6 +218,29 @@ export function AgentListPage({
         </div>
 
         {/* R1: chooser between the guided wizard and manifest import. */}
+        {wizardStage === "chooser" && otherBackends(backends).length > 0 && (
+          <Card className="p-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs text-muted-foreground">Or create it on another backend:</span>
+              {otherBackends(backends).map((b) => (
+                <Button key={b.kind} size="sm" variant="outline" onClick={() => { setChosenBackend(b); setWizardStage("backend"); }}>
+                  {b.display_name}
+                </Button>
+              ))}
+            </div>
+          </Card>
+        )}
+        {wizardStage === "backend" && chosenBackend && (
+          <Card className="p-4">
+            <BackendAgentForm
+              backend={chosenBackend}
+              onSubmit={handleCreateOnBackend}
+              onCancel={() => setWizardStage("chooser")}
+              groupRestriction={groupRestriction}
+              ownerRestriction={ownerRestriction}
+            />
+          </Card>
+        )}
         {wizardStage === "chooser" && (
           <Card className="p-4">
             <AgentWizardChooser
