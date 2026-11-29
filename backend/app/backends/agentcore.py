@@ -24,6 +24,7 @@ from app.backends.base import (
     DeploymentState,
     DeploymentStatus,
     InvokeRequest,
+    ResumeRequest,
 )
 from app.services import agentcore as agentcore_service
 from app.services import deployment as deployment_service
@@ -124,6 +125,11 @@ class AgentCoreBackend:
             harness_service.delete_harness(harness_id, region)
         else:
             deployment_service.delete_runtime(self._runtime_id(ref), region)
+
+    def resume(self, ref: BackendRef, request: ResumeRequest) -> Iterator[dict[str, Any]]:
+        # AgentCore never yields a pause chunk: its approvals and elicitations are
+        # answered by invoking again with the response in the request's options.
+        raise BackendError("AgentCore turns are resumed through invoke")
 
     def invoke(self, ref: BackendRef, request: InvokeRequest) -> Iterator[dict[str, Any]]:
         region = self._region(ref)

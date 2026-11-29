@@ -56,6 +56,9 @@ class FakeBackend:
     def invoke(self, ref, request):
         yield {"type": "text", "text": request.prompt}
 
+    def resume(self, ref, request):
+        raise NotImplementedError
+
 
 class TestRegistry(unittest.TestCase):
     def test_register_and_get(self) -> None:

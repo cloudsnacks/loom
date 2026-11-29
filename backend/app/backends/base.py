@@ -144,6 +144,67 @@ class InvokeRequest:
     options: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class PendingToolCall:
+    """A tool call the agent may not make until a person allows it."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PendingQuestion:
+    """A question the agent asks the person. No choices means a free answer."""
+
+    question: str
+    choices: tuple[str, ...] = ()
+    multiple: bool = False
+
+
+@dataclass(frozen=True)
+class Pause:
+    """A turn that stopped to wait for a person.
+
+    A backend yields it as the content of a ``pause`` chunk and ends the
+    stream. The turn continues with ``AgentBackend.resume``, which gets
+    ``token`` back unchanged: whatever the backend needs to find the paused
+    turn again.
+    """
+
+    tool_calls: tuple[PendingToolCall, ...] = ()
+    questions: tuple[PendingQuestion, ...] = ()
+    hint: str = ""
+    token: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ToolDecision:
+    """A person's decision on one pending tool call."""
+
+    id: str
+    approved: bool
+    reason: str | None = None
+
+
+@dataclass
+class ResumeRequest:
+    """A person's answer to a ``Pause``.
+
+    ``decisions`` answers its tool calls. ``answers`` has one entry per
+    question, in order, each the values chosen or typed; it is ``None`` when
+    the person declined to answer.
+    """
+
+    session_id: str
+    token: dict[str, Any]
+    decisions: tuple[ToolDecision, ...] = ()
+    answers: tuple[tuple[str, ...], ...] | None = None
+    actor_id: str | None = None
+    access_token: str | None = None
+    user_access_token: str | None = None
+
+
 class BackendError(Exception):
     """A backend could not do what was asked."""
 
@@ -177,4 +238,11 @@ class AgentBackend(Protocol):
 
     def invoke(self, ref: BackendRef, request: InvokeRequest) -> Iterator[dict[str, Any]]:
         """Send one turn to the agent and stream the chunks it returns."""
+        ...
+
+    def resume(self, ref: BackendRef, request: ResumeRequest) -> Iterator[dict[str, Any]]:
+        """Continue a turn that ended in a ``pause`` chunk, with the person's answer.
+
+        Only called on a backend with ``Capability.HUMAN_IN_THE_LOOP``.
+        """
         ...

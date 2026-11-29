@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from unittest.mock import patch
 from typing import Any, Iterator
 
 from fastapi.testclient import TestClient
@@ -20,6 +21,11 @@ from app.backends import (
     DeploymentState,
     DeploymentStatus,
     InvokeRequest,
+    Pause,
+    PendingQuestion,
+    PendingToolCall,
+    ResumeRequest,
+    ToolDecision,
 )
 from app.backends.agentcore import AgentCoreBackend
 from app.backends.registry import reset_registry
@@ -43,6 +49,8 @@ class RecordingBackend:
         self.deployed: list[AgentSpec] = []
         self.deleted: list[BackendRef] = []
         self.invoked: list[tuple[BackendRef, InvokeRequest]] = []
+        self.resumed: list[tuple[BackendRef, ResumeRequest]] = []
+        self.resume_chunks: list[dict[str, Any]] = []
         self.state = DeploymentState.CREATING
         self.fail: str | None = None
         self.chunks: list[dict[str, Any]] = [
@@ -81,6 +89,11 @@ class RecordingBackend:
         for chunk in self.chunks:
             yield chunk
         self._check("invoke")
+
+    def resume(self, ref: BackendRef, request: ResumeRequest) -> Iterator[dict[str, Any]]:
+        self.resumed.append((ref, request))
+        for chunk in self.resume_chunks:
+            yield chunk
 
 
 def _events(body: str) -> list[tuple[str, dict[str, Any]]]:
@@ -252,6 +265,50 @@ class TestBackendAgents(unittest.TestCase):
         self.assertEqual(events[-1][0], "error")
         self.assertIn("invoke refused", events[-1][1]["message"])
         self.assertEqual(self.db.query(Invocation).one().status, "error")
+
+    def test_a_pause_is_put_to_the_person_and_the_turn_resumed(self) -> None:
+        agent_id = self._create().json()["id"]
+        pause = Pause(
+            tool_calls=(PendingToolCall(id="t1", name="delete_file", arguments={"path": "/tmp/x"}),),
+            questions=(PendingQuestion("Which colour?", choices=("red", "blue")), PendingQuestion("Why?")),
+            hint="Deleting needs approval",
+            token={"task": "task-1"},
+        )
+        self.backend.chunks = [{"type": "text", "content": "Wait. "}, {"type": "pause", "content": pause}]
+        self.backend.resume_chunks = [
+            {"type": "text", "content": "Done."},
+            {"type": "metadata", "content": {"input_tokens": 5, "output_tokens": 2}},
+        ]
+        answers = iter([
+            {"decision": "rejected", "reason": "not that file", "decided_by": "sam"},
+            {"decision": "approved", "content": {"answer_0": "blue", "answer_1": ""}},
+        ])
+
+        async def decide(request_id: str, timeout: float) -> dict[str, Any]:
+            return next(answers)
+
+        with patch("app.routers.approvals.wait_for_approval", decide):
+            response = self.client.post(f"/api/agents/{agent_id}/invoke", json={"prompt": "Hi", "qualifier": "DEFAULT"})
+        events = _events(response.text)
+        self.assertEqual(
+            [name for name, _ in events],
+            ["session_start", "chunk", "approval_request", "approval_resolved", "elicitation_request", "chunk", "session_end"],
+        )
+        approval, question = events[2][1], events[4][1]
+        self.assertEqual((approval["tool_name"], approval["tool_input_summary"]), ("delete_file", '{"path": "/tmp/x"}'))
+        self.assertEqual(events[3][1]["status"], "rejected")
+        self.assertEqual(question["schema"]["properties"]["answer_0"], {
+            "type": "string", "description": "Which colour?", "enum": ["red", "blue"],
+        })
+        self.assertNotIn("enum", question["schema"]["properties"]["answer_1"])
+
+        (ref, resume), = self.backend.resumed
+        self.assertEqual(resume.token, {"task": "task-1"})
+        self.assertEqual(resume.decisions, (ToolDecision(id="t1", approved=False, reason="not that file"),))
+        self.assertEqual(resume.answers, (("blue",), ()))
+        self.assertEqual(resume.session_id, events[-1][1]["session_id"])
+        self.assertEqual(self.db.query(Invocation).one().response_text, "Wait. Done.")
+        self.assertEqual(events[-1][1]["input_tokens"], 5)
 
 
 if __name__ == "__main__":

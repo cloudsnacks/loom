@@ -41,7 +41,9 @@ function needsPolling(agent: AgentResponse): boolean {
         agent.endpoint_status === "CREATING")) ||
     (agent.source === "harness" &&
       (agent.status === "CREATING" || agent.status === "UPDATING" ||
-        DEPLOY_IN_PROGRESS.has(agent.deployment_status ?? "")))
+        DEPLOY_IN_PROGRESS.has(agent.deployment_status ?? ""))) ||
+    // Modified by cloudsnacks (FORK_PATCHES.md): an agent on another backend is watched the same way.
+    (agent.source === "backend" && (agent.status === "CREATING" || agent.status === "UPDATING"))
   );
 }
 

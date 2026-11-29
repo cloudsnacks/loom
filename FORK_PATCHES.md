@@ -35,14 +35,14 @@ sync. We merge, never rebase.
 | `frontend/src/App.tsx` | Renders what extensions register: their navigation items at the end of each sidebar section, the selected item's page, and the logo and name from branding. The Agents navigation item returns to the agent list from an agent's page | Yes, with `src/extensions/` |
 | `frontend/src/pages/AgentListPage.tsx` | When another backend is registered, the new-agent chooser offers it and opens `BackendAgentForm` | Yes, with `app/backends/` |
 | `frontend/src/pages/AgentDetailPage.tsx` | Reads the agent's backend and disables the Evaluations tab, with the reason, when the backend lacks that capability | Yes, with `app/backends/` |
-| `frontend/src/pages/{Login,Chat,Registry,CostDashboard,Catalog}Page.tsx`, `frontend/src/components/{AgentCard,MemoryManagementPanel,IdentityProviderPanel,GuardrailDefaultSettings}.tsx`, `frontend/src/hooks/useAgents.ts`, `frontend/src/i18n/locales/{en,ja}.json` | The product name and logo shown to the user come from branding instead of the literal "Loom" | Yes, with `src/extensions/` |
+| `frontend/src/pages/{Login,Chat,Registry,CostDashboard,Catalog}Page.tsx`, `frontend/src/components/{AgentCard,MemoryManagementPanel,IdentityProviderPanel,GuardrailDefaultSettings}.tsx`, `frontend/src/hooks/useAgents.ts` (which also polls an agent on another backend while it is created), `frontend/src/i18n/locales/{en,ja}.json` | The product name and logo shown to the user come from branding instead of the literal "Loom" | Yes, with `src/extensions/` |
 | `frontend/src/contexts/AuthContext.tsx` | With no identity provider configured, the user carries the super-admin groups the backend already assumes for the local-dev bypass, so agents with a `loom:group` tag can be invoked | Yes |
 | `frontend/src/api/types.ts` | `AgentResponse.source` can be `"backend"` | Yes, with `app/backends/` |
 | `frontend/src/main.tsx` | Imports `@/extensions/installed` before the app renders and sets the document title from branding | Yes, with `src/extensions/` |
 | `frontend/vite.config.ts` | `LOOM_EXTENSIONS_ENTRY` replaces `src/extensions/installed.ts` with a build's own module | Yes, with `src/extensions/` |
 | `backend/app/routers/invocations.py` | Invokes and resumes agents through `backend_for(agent).invoke` instead of `invoke_agent`, `invoke_harness_stream` and `resume_harness_stream` | Yes, with `app/backends/` |
 | `backend/app/routers/agents.py` | Creates, updates, reads and deletes runtimes and harnesses through the agent's backend (`deploy`, `update`, `status`, `delete`) instead of `create_runtime`, `update_runtime`, `get_runtime`, `delete_runtime` and the harness equivalents. The preparation around those calls (IAM, artifacts, credential providers, endpoints) and the delete poll in `_delete_agent_background` are unchanged | Yes, with `app/backends/` |
-| `backend/app/routers/agents.py`, `backend/app/routers/invocations.py` | Hand over to `app/backends/agents.py` when an agent's backend is not AgentCore: at the top of create (the request gains `backend` and `backend_options`), status, refresh and delete, and at the invoke dispatch | Yes, with `app/backends/` |
+| `backend/app/routers/agents.py`, `backend/app/routers/invocations.py` | Hand over to `app/backends/agents.py` when an agent's backend is not AgentCore: at the top of create (the request gains `backend` and `backend_options`), status, refresh and delete, and at the invoke dispatch. The agent response lists no deprecated models for such an agent: its backend names its own models | Yes, with `app/backends/` |
 | `backend/app/routers/evaluations.py` | Test-case runs invoke the agent through its backend | Yes, with `app/backends/` |
 | `backend/tests/test_invocations.py`, `test_evaluations.py`, `test_auth.py`, `test_guardrails.py`, `test_model_selection.py` | Patch targets only: the routers no longer import `invoke_agent` or `invoke_harness_stream`, so the mocks patch `app.backends.agentcore.agentcore_service` and `harness_service`. A new upstream test that patches the old router names fails with `AttributeError`; retarget it the same way | Yes, with `app/backends/` |
 | `test_agents_deploy.py`, `test_guardrails.py`, `test_harness.py`, `test_tags.py` in `backend/tests/` | Patch targets only, for the lifecycle calls: `app.routers.agents.create_runtime` and friends became `app.backends.agentcore.deployment_service.*` and `harness_service.*` | Yes, with `app/backends/` |
@@ -51,7 +51,7 @@ sync. We merge, never rebase.
 
 | File | What it is |
 |---|---|
-| `backend/app/backends/` | The backend interface (`AgentBackend`, `Capabilities`, `BackendRef`, `AgentSpec`, `Deployment`, `InvokeRequest`), the registry with `loom.backends` entry point plugins, and the AgentCore backend over the existing services |
+| `backend/app/backends/` | The backend interface (`AgentBackend`, `Capabilities`, `BackendRef`, `AgentSpec`, `Deployment`, `InvokeRequest`, and `Pause` with `ResumeRequest` for a turn that waits for a person), the registry with `loom.backends` entry point plugins, and the AgentCore backend over the existing services |
 | `backend/app/routers/backends.py` | Lists backends and an agent's backend with their capabilities |
 | `backend/tests/test_backends.py` | Tests for all of the above |
 | `backend/app/plugins.py` | Loads router plugins from the `loom.routers` entry point group |
@@ -61,5 +61,5 @@ sync. We merge, never rebase.
 | `frontend/src/lib/backends.ts`, `frontend/src/api/backends.ts` | Backends and their capabilities, and the create request for an agent on a non-default backend |
 | `frontend/src/components/BackendAgentForm.tsx` | The form that creates an agent on a non-default backend |
 | `frontend/tests/backends.test.ts` | Tests for `lib/backends.ts` |
-| `backend/app/backends/agents.py` | Create, status, delete and invoke for an agent on a backend other than AgentCore, through `AgentBackend` only |
+| `backend/app/backends/agents.py` | Create, status, delete and invoke for an agent on a backend other than AgentCore, through `AgentBackend` only. A `pause` chunk is put to the person through Loom's approval and elicitation events, and the turn continues with `AgentBackend.resume` |
 | `backend/tests/test_backend_agents.py` | Tests for the above, against a recording backend |

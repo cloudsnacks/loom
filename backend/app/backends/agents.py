@@ -33,6 +33,9 @@ from app.backends.base import (
     DeploymentState,
     DeploymentStatus,
     InvokeRequest,
+    Pause,
+    ResumeRequest,
+    ToolDecision,
 )
 from app.backends.registry import DEFAULT_BACKEND, UnknownBackendError, backend_for, get_registry
 from app.dependencies.auth import UserInfo
@@ -180,6 +183,66 @@ def delete(agent: Agent, cleanup: bool, db: Session) -> None:
     _remove(agent, db)
 
 
+PAUSE_TIMEOUT_SECONDS = 300.0
+
+
+async def _ask_person(
+    pause: Pause, resume: ResumeRequest, session: InvocationSession
+) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
+    """Put a pause to the person through Loom's approval and elicitation dialogs.
+
+    Yields the events those dialogs listen for and fills ``resume`` with what
+    the person decided. No answer within the timeout counts as a refusal.
+    """
+    from app.routers.approvals import create_approval_request, wait_for_approval
+
+    decisions: list[ToolDecision] = []
+    for call in pause.tool_calls:
+        request_id = create_approval_request(requester_id=session.user_id)
+        yield "approval_request", {
+            "request_id": request_id,
+            "tool_name": call.name,
+            "tool_input_summary": (json.dumps(call.arguments) if call.arguments else pause.hint)[:200],
+            "policy_name": "",
+            "policy_type": "backend",
+            "approval_mode": "require_approval",
+            "timeout_seconds": int(PAUSE_TIMEOUT_SECONDS),
+            "session_id": session.session_id,
+        }
+        decision = await wait_for_approval(request_id, timeout=PAUSE_TIMEOUT_SECONDS)
+        outcome = decision.get("decision", "timeout")
+        yield "approval_resolved", {
+            "request_id": request_id,
+            "status": outcome,
+            "decided_by": decision.get("decided_by"),
+            "reason": decision.get("reason"),
+        }
+        decisions.append(ToolDecision(id=call.id, approved=outcome == "approved", reason=decision.get("reason")))
+    resume.decisions = tuple(decisions)
+
+    if pause.questions:
+        request_id = create_approval_request(requester_id=session.user_id)
+        properties: dict[str, Any] = {}
+        for index, question in enumerate(pause.questions):
+            field: dict[str, Any] = {"type": "string", "description": question.question}
+            if question.choices:
+                field["enum"] = list(question.choices)
+            properties[f"answer_{index}"] = field
+        yield "elicitation_request", {
+            "elicitation_id": request_id,
+            "request_id": request_id,
+            # Each question is shown with its own field, so no message repeats them.
+            "message": "",
+            "schema": {"type": "object", "properties": properties, "required": list(properties)},
+        }
+        decision = await wait_for_approval(request_id, timeout=PAUSE_TIMEOUT_SECONDS)
+        if decision.get("decision") == "approved":
+            content = decision.get("content") or {}
+            resume.answers = tuple(
+                (str(content[key]),) if content.get(key) not in (None, "") else () for key in properties
+            )
+
+
 async def invoke_events(
     agent: Agent,
     session: InvocationSession,
@@ -233,6 +296,18 @@ async def invoke_events(
             elif kind == "metadata" and isinstance(content, dict):
                 input_tokens = content.get("input_tokens", 0)
                 output_tokens = content.get("output_tokens", 0)
+            elif kind == "pause" and isinstance(content, Pause):
+                # The stream ends after a pause; the turn goes on in a new one.
+                resume = ResumeRequest(
+                    session_id=session_id,
+                    token=content.token,
+                    actor_id=actor_id,
+                    access_token=access_token,
+                    user_access_token=user_access_token,
+                )
+                async for event in _ask_person(content, resume, session):
+                    yield event
+                chunks = backend.resume(ref, resume)
 
         client_done_time = time.time()
         invocation.client_done_time = client_done_time

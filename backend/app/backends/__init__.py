@@ -17,6 +17,11 @@ from app.backends.base import (
     DeploymentState,
     DeploymentStatus,
     InvokeRequest,
+    Pause,
+    PendingQuestion,
+    PendingToolCall,
+    ResumeRequest,
+    ToolDecision,
 )
 from app.backends.registry import (
     DEFAULT_BACKEND,
@@ -39,6 +44,11 @@ __all__ = [
     "DeploymentState",
     "DeploymentStatus",
     "InvokeRequest",
+    "Pause",
+    "PendingQuestion",
+    "PendingToolCall",
+    "ResumeRequest",
+    "ToolDecision",
     "UnknownBackendError",
     "backend_for",
     "get_registry",

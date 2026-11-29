@@ -530,6 +530,10 @@ def _agent_response(agent: Agent, db: Session) -> AgentResponse:
     if model_id and model_id not in candidate_ids:
         candidate_ids.append(model_id)
     deprecated_model_ids = sorted(mid for mid in candidate_ids if mid not in valid_model_ids)
+    # Modified by cloudsnacks (FORK_PATCHES.md): another backend names its own models, which
+    # Settings → Models does not list.
+    if backend_agents.is_backend_agent(agent):
+        deprecated_model_ids = []
 
     result = AgentResponse(
         **agent_dict,
