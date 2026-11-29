@@ -1,4 +1,6 @@
-// Modified by cloudsnacks (FORK_PATCHES.md): the product name and logo come from branding.
+// Modified by cloudsnacks (FORK_PATCHES.md): the product name and logo come from branding,
+// and the registry's history is shown at the end where it keeps one.
+import { RegistryHistory } from "@/components/RegistryHistory";
 import { getBranding } from "@/extensions/registry";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { AgentCard } from "@/components/AgentCard";
@@ -1113,6 +1115,14 @@ export function CatalogPage({
       </section>
       )}
 
+      {registryEnabled && userGroups.includes("t-admin") && (
+        <RegistryHistory
+          refreshKey={[
+            ...[...agents, ...mcpServers, ...a2aAgents].map((r) => r.registry_status ?? ""),
+            ...skillRecords.map((r) => r.status),
+          ].join()}
+        />
+      )}
     </div>
   );
 }
