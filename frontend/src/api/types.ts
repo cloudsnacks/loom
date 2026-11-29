@@ -13,7 +13,8 @@ export interface AgentResponse {
   active_session_count: number;
   registered_at: string | null;
   last_refreshed_at: string | null;
-  source: "register" | "deploy" | "harness" | null;
+  // Modified by cloudsnacks (FORK_PATCHES.md): "backend" is an agent on a backend other than AgentCore.
+  source: "register" | "deploy" | "harness" | "backend" | null;
   deployment_status: string | null;
   execution_role_arn: string | null;
   config_hash: string | null;

@@ -4,6 +4,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { getAgentBackend } from "@/api/backends";
+import { unavailableReason, type AgentBackendInfo } from "@/lib/backends";
 import { Key, Check, X, Shield } from "lucide-react";
 import type { SSETokenInfo } from "@/api/types";
 import { InvokePanel } from "@/components/InvokePanel";
@@ -71,6 +73,10 @@ export function AgentDetailPage({
   const [evalFormOpen, setEvalFormOpen] = useState(false);
   const [testCaseSummary, setTestCaseSummary] = useState<TestCaseRunSummary | null>(null);
   const [evalOverview, setEvalOverview] = useState<EvaluationOverviewResponse | null>(null);
+  // Modified by cloudsnacks (FORK_PATCHES.md): what the agent's backend cannot do is greyed out.
+  const [agentBackend, setAgentBackend] = useState<AgentBackendInfo | null>(null);
+  useEffect(() => { getAgentBackend(agent.id).then(setAgentBackend).catch(() => setAgentBackend(null)); }, [agent.id]);
+  const evaluationsUnavailable = unavailableReason(agentBackend, "evaluations");
   const [evalOverviewLoading, setEvalOverviewLoading] = useState(true);
   const [editingDescription, setEditingDescription] = useState(false);
   const [descriptionDraft, setDescriptionDraft] = useState("");
@@ -240,9 +246,12 @@ export function AgentDetailPage({
         <TabsList variant="line" className="h-auto justify-start gap-5 rounded-none bg-transparent p-0">
           <TabsTrigger value="details" className="rounded-none px-0.5 pb-2.5 text-[13.5px] font-medium data-[state=active]:shadow-none">Details</TabsTrigger>
           <TabsTrigger value="invoke" className="rounded-none px-0.5 pb-2.5 text-[13.5px] font-medium data-[state=active]:shadow-none">Invoke</TabsTrigger>
-          <TabsTrigger value="evaluations" className="rounded-none px-0.5 pb-2.5 text-[13.5px] font-medium data-[state=active]:shadow-none">
+          <TabsTrigger value="evaluations" disabled={!!evaluationsUnavailable} className="rounded-none px-0.5 pb-2.5 text-[13.5px] font-medium data-[state=active]:shadow-none">
             <span className="flex items-center gap-1.5">
               Evaluations
+              {evaluationsUnavailable && (
+                <span className="text-[10px] font-normal text-muted-foreground">({evaluationsUnavailable})</span>
+              )}
               {failingCount > 0 ? (
                 <span className="rounded-full bg-destructive px-1.5 py-0 text-[10px] font-medium text-destructive-foreground">
                   {failingCount} failing
