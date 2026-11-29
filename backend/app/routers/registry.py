@@ -19,7 +19,10 @@ from app.services.registry import get_registry_client
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/registry", tags=["registry"])
+# Modified by cloudsnacks (FORK_PATCHES.md): the database registry records who made each change.
+from app.services.registry_db import note_registry_actor
+
+router = APIRouter(prefix="/api/registry", tags=["registry"], dependencies=[Depends(note_registry_actor)])
 
 
 # ---------------------------------------------------------------------------

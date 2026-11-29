@@ -24,6 +24,7 @@ from app.models.evaluation import EvaluationTestCase, EvaluationRun
 # table. Same latent bug that was fixed for evaluation.py.
 from app.models.a2a import A2aAgent, A2aAgentSkill, A2aAgentAccess
 from app.models.identity_provider import IdentityProvider
+from app.models.registry_record import RegistryRecord, RegistryRecordEvent  # Modified by cloudsnacks (FORK_PATCHES.md)
 
 __all__ = [
     "Agent", "InvocationSession", "Invocation", "ConfigEntry",

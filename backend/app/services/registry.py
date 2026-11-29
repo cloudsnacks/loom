@@ -29,6 +29,11 @@ def get_registry_client() -> "RegistryClient":
     """Return (or lazily create) the module-level RegistryClient singleton."""
     global _client
     if _client is None:
+        # Modified by cloudsnacks (FORK_PATCHES.md): the registry can be the database.
+        from app.services.registry_db import DatabaseRegistryClient, database_registry_selected
+        if database_registry_selected():
+            _client = DatabaseRegistryClient()
+            return _client
         registry_id = os.getenv("LOOM_REGISTRY_ID", "")
         region = os.getenv("AWS_REGION", "us-east-1")
         _client = RegistryClient(registry_id=registry_id, region=region)
@@ -38,6 +43,10 @@ def get_registry_client() -> "RegistryClient":
 def configure_registry(registry_id: str, region: str | None = None) -> "RegistryClient":
     """Reconfigure the singleton with a new registry ID. Called on settings update."""
     global _client
+    # Modified by cloudsnacks (FORK_PATCHES.md): a registry ARN in the settings does not replace the database.
+    from app.services.registry_db import database_registry_selected
+    if database_registry_selected():
+        return get_registry_client()
     rgn = region or os.getenv("AWS_REGION", "us-east-1")
     _client = RegistryClient(registry_id=registry_id, region=rgn)
     return _client
