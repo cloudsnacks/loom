@@ -1,3 +1,5 @@
+// Modified by cloudsnacks (FORK_PATCHES.md): the product name and logo come from branding.
+import { getBranding } from "@/extensions/registry";
 import { useState, useEffect, useRef } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Loader2, Trash2, Pencil } from "lucide-react";
@@ -294,8 +296,8 @@ export function AgentCard({ agent, onSelect, onDelete, onEdit, readOnly, deleteS
         title="Remove agent"
         description={
           showCleanupOption
-            ? `Remove agent "${agent.name ?? agent.runtime_id}" from Loom and delete it from AgentCore? This cannot be undone.`
-            : `Remove agent "${agent.name ?? agent.runtime_id}" from Loom? This cannot be undone.`
+            ? `Remove agent "${agent.name ?? agent.runtime_id}" from ${getBranding().name} and delete it from AgentCore? This cannot be undone.`
+            : `Remove agent "${agent.name ?? agent.runtime_id}" from ${getBranding().name}? This cannot be undone.`
         }
         confirmLabel="Confirm"
         onConfirm={() => {

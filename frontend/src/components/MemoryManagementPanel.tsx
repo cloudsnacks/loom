@@ -1,3 +1,5 @@
+// Modified by cloudsnacks (FORK_PATCHES.md): the product name and logo come from branding.
+import { getBranding } from "@/extensions/registry";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -340,7 +342,7 @@ export function MemoryManagementPanel({ viewMode, readOnly, groupRestriction, ow
       } else {
         // Immediately removed (local-only, FAILED state, or no AWS ID)
         setMemories((prev) => prev.filter((m) => m.id !== id));
-        toast.success(deleteInAws ? "Memory resource deleted" : "Memory removed from Loom");
+        toast.success(deleteInAws ? "Memory resource deleted" : `Memory removed from ${getBranding().name}`);
       }
     } catch (e) {
       toast.error(parseApiError(e));

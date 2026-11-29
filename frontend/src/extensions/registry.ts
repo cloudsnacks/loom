@@ -29,6 +29,8 @@ export interface Branding {
   name: string;
   logoLight: string;
   logoDark: string;
+  /** Replaces the page's icon when set. */
+  favicon?: string;
 }
 
 // Slot components take whatever props the host component passes at that slot.

@@ -1,3 +1,5 @@
+// Modified by cloudsnacks (FORK_PATCHES.md): the product name and logo come from branding.
+import { getBranding } from "@/extensions/registry";
 import { useEffect, useState, useCallback, useRef, Fragment } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -381,7 +383,7 @@ export function CostDashboardPage({ groupRestriction, days }: CostDashboardPageP
               <Card className="gap-0 overflow-hidden py-0">
                 <div className="flex items-center gap-2.5 border-b px-4 py-3">
                   <span className="text-[13.5px] font-semibold">Memory actuals</span>
-                  <span className="text-[11.5px] text-muted-foreground">From APPLICATION_LOGS, filtered to Loom-tracked sessions.</span>
+                  <span className="text-[11.5px] text-muted-foreground">From APPLICATION_LOGS, filtered to {getBranding().name}-tracked sessions.</span>
                 </div>
                 <Table>
                   <TableHeader>

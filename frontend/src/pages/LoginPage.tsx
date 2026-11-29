@@ -1,3 +1,5 @@
+// Modified by cloudsnacks (FORK_PATCHES.md): the product name and logo come from branding.
+import { getBranding } from "@/extensions/registry";
 import { useState } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import { Button } from "@/components/ui/button";
@@ -106,13 +108,13 @@ export function LoginPage() {
       <div className="w-full max-w-sm space-y-6">
         <div className="text-center">
           <img
-            src="/assets/loom_dark_alt.png"
-            alt="Loom"
+            src={getBranding().logoDark}
+            alt={getBranding().name}
             className="h-16 mx-auto dark:block hidden"
           />
           <img
-            src="/assets/loom_light_alt.png"
-            alt="Loom"
+            src={getBranding().logoLight}
+            alt={getBranding().name}
             className="h-16 mx-auto dark:hidden block"
           />
         </div>

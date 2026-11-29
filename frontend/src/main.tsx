@@ -7,7 +7,11 @@ import App from "./App";
 import "./i18n";
 import "./index.css";
 
-document.title = getBranding().name;
+const branding = getBranding();
+document.title = branding.name;
+if (branding.favicon) {
+  document.querySelector<HTMLLinkElement>('link[rel="icon"]')?.setAttribute("href", branding.favicon);
+}
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

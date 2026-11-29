@@ -573,7 +573,8 @@ function AppContent() {
                 icon={Bot}
                 label={t("nav.agents")}
                 active={activePersona === "builder"}
-                onClick={() => setActivePersona("builder")}
+                // Modified by cloudsnacks (FORK_PATCHES.md): from an agent's page, this goes back to the list.
+                onClick={() => { setActivePersona("builder"); breadcrumb[0]?.onClick?.(); }}
                 count={agents.length}
               />
             )}

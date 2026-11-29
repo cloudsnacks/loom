@@ -1,3 +1,5 @@
+// Modified by cloudsnacks (FORK_PATCHES.md): the product name and logo come from branding.
+import { getBranding } from "@/extensions/registry";
 import { useState, useEffect, useMemo, Component, type ReactNode, type ErrorInfo } from "react";
 import { Search, Check, Circle, X, LayoutGrid, TableIcon, ChevronRight, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -248,7 +250,7 @@ function DescriptorView({ descriptors, descriptorType, metadataSlot }: { descrip
 
           {loomMeta && (
             <div>
-              <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground/70 mb-1">Loom Metadata</div>
+              <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground/70 mb-1">{getBranding().name} Metadata</div>
               <div className="rounded border bg-input-bg p-3 space-y-0.5">
                 {Object.entries(loomMeta).map(([k, v]) => (
                   <div key={k}>{k}: <span className="text-foreground">{String(v)}</span></div>

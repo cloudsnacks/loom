@@ -1,3 +1,5 @@
+// Modified by cloudsnacks (FORK_PATCHES.md): the product name and logo come from branding.
+import { getBranding } from "@/extensions/registry";
 import { useState, useEffect, useCallback, useRef } from "react";
 import type { AgentResponse, AgentDeployRequest, AgentHarnessDeployRequest } from "@/api/types";
 import * as agentsApi from "@/api/agents";
@@ -241,7 +243,7 @@ export function useAgents() {
       } else {
         // Immediately removed (local-only or no runtime)
         setAgents((prev) => prev.filter((a) => a.id !== id));
-        toast.success(cleanupAws ? "Agent deleted" : "Agent removed from Loom");
+        toast.success(cleanupAws ? "Agent deleted" : `Agent removed from ${getBranding().name}`);
       }
     },
     [],

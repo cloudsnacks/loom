@@ -1,3 +1,5 @@
+// Modified by cloudsnacks (FORK_PATCHES.md): the product name and logo come from branding.
+import { getBranding } from "@/extensions/registry";
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { navigateToExternal } from "@/lib/navigation";
 import { Send, Plus, Brain, LogOut, Bot, User, X, Loader2, Sun, Moon, RefreshCw, ChevronDown, Wrench, Plug, KeyRound, Unplug, Link2, UserCheck, AlertTriangle, Shield } from "lucide-react";
@@ -786,10 +788,10 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
             <img
               src={
                 isLightTheme(theme)
-                  ? "/assets/loom_light_alt.png"
-                  : "/assets/loom_dark_alt.png"
+                  ? getBranding().logoLight
+                  : getBranding().logoDark
               }
-              alt="Loom"
+              alt={getBranding().name}
               className="h-15"
             />
           </div>

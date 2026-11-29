@@ -32,9 +32,10 @@ sync. We merge, never rebase.
 | `backend/app/models/agent.py` | `backend` and `backend_ref` columns: which backend an agent runs on, and its reference there | Yes, with `app/backends/` |
 | `backend/app/db.py` | The two columns in `_migrate_add_columns`, so existing databases get them (`backend` defaults to `agentcore`) | Yes, with `app/backends/` |
 | `backend/app/main.py` | Registers `routers/backends.py` (`GET /api/backends`, `GET /api/agents/{id}/backend`), and includes router plugins from the `loom.routers` entry point group after Loom's own routers | Yes, with `app/backends/` and `app/plugins.py` |
-| `frontend/src/App.tsx` | Renders what extensions register: their navigation items at the end of each sidebar section, the selected item's page, and the logo and name from branding | Yes, with `src/extensions/` |
+| `frontend/src/App.tsx` | Renders what extensions register: their navigation items at the end of each sidebar section, the selected item's page, and the logo and name from branding. The Agents navigation item returns to the agent list from an agent's page | Yes, with `src/extensions/` |
 | `frontend/src/pages/AgentListPage.tsx` | When another backend is registered, the new-agent chooser offers it and opens `BackendAgentForm` | Yes, with `app/backends/` |
 | `frontend/src/pages/AgentDetailPage.tsx` | Reads the agent's backend and disables the Evaluations tab, with the reason, when the backend lacks that capability | Yes, with `app/backends/` |
+| `frontend/src/pages/{Login,Chat,Registry,CostDashboard,Catalog}Page.tsx`, `frontend/src/components/{AgentCard,MemoryManagementPanel,IdentityProviderPanel,GuardrailDefaultSettings}.tsx`, `frontend/src/hooks/useAgents.ts`, `frontend/src/i18n/locales/{en,ja}.json` | The product name and logo shown to the user come from branding instead of the literal "Loom" | Yes, with `src/extensions/` |
 | `frontend/src/contexts/AuthContext.tsx` | With no identity provider configured, the user carries the super-admin groups the backend already assumes for the local-dev bypass, so agents with a `loom:group` tag can be invoked | Yes |
 | `frontend/src/api/types.ts` | `AgentResponse.source` can be `"backend"` | Yes, with `app/backends/` |
 | `frontend/src/main.tsx` | Imports `@/extensions/installed` before the app renders and sets the document title from branding | Yes, with `src/extensions/` |

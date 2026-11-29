@@ -1,3 +1,5 @@
+// Modified by cloudsnacks (FORK_PATCHES.md): the product name and logo come from branding.
+import { getBranding } from "@/extensions/registry";
 // Settings > Models: the global default Bedrock guardrail (issue #17).
 // GET/PUT /api/settings/guardrail-default; guardrail list from GET /api/settings/guardrails.
 import { useEffect, useState } from "react";
@@ -77,7 +79,7 @@ export function GuardrailDefaultSettings({ canEdit }: { canEdit: boolean }) {
     <>
       <SettingsCard title={t("settings.guardrails.title")} description={t("settings.guardrails.description")} action={defaultLoading ? undefined : sourcePill}>
         <div className="flex flex-col gap-1.5 border-b bg-muted px-[18px] py-2.5 text-[11.5px] leading-[1.5] text-muted-foreground">
-          <span>{t("settings.guardrails.policiesNote")}</span>
+          <span>{t("settings.guardrails.policiesNote", { appName: getBranding().name })}</span>
           {source === "environment" && <span className="text-foreground">{t("settings.guardrails.environmentNote")}</span>}
           {readOnly && <span>{t("settings.guardrails.readOnlyNote")}</span>}
           {!defaultLoading && !guardrailDefault && <span className="text-destructive">{t("settings.guardrails.loadFailed")}</span>}
