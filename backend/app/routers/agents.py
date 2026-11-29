@@ -43,7 +43,8 @@ from app.routers.utils import (
 
 # Modified by cloudsnacks (FORK_PATCHES.md): agents are deployed, updated,
 # read and deleted through their backend (app.backends).
-from app.backends import AgentSpec, backend_for, get_registry
+from app.backends import DEFAULT_BACKEND, AgentSpec, backend_for, get_registry
+from app.backends import agents as backend_agents
 from app.services.agentcore import describe_runtime, list_runtime_endpoints
 from app.services.deployment import (
     _merge_tags,
@@ -162,6 +163,9 @@ class AgentDeployRequest(BaseModel):
 class AgentCreateRequest(BaseModel):
     """Unified request model that accepts register, deploy, or harness payloads."""
     source: str = Field(default="register", description="Creation mode: 'register', 'deploy', or 'harness'")
+    # Modified by cloudsnacks (FORK_PATCHES.md): which backend runs the agent.
+    backend: str | None = Field(None, description="Backend kind (see GET /api/backends); AgentCore when omitted. On another backend, source 'harness' means a managed agent and 'deploy' one with its own code.")
+    backend_options: dict[str, Any] | None = Field(None, description="Options passed through to a non-default backend")
     # Register fields
     arn: str | None = Field(None, description="AgentCore Runtime ARN (required for register)")
     # Deploy fields
@@ -1150,6 +1154,11 @@ def create_agent(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Demo users must prefix agent names with 'demo_'",
             )
+
+    # Modified by cloudsnacks (FORK_PATCHES.md)
+    if (request.backend or DEFAULT_BACKEND) != DEFAULT_BACKEND:
+        tags, _ = _resolve_tags(db, require_group_tag(request.tags, "agent", user=user))
+        return _agent_response(backend_agents.create(request, _build_system_prompt(request), tags, db), db)
 
     if request.source == "register":
         return _register_agent(request, db, user)
@@ -3582,6 +3591,11 @@ def get_agent_status(
     """
     agent = get_agent_or_404(agent_id, db, user)
 
+    # Modified by cloudsnacks (FORK_PATCHES.md)
+    if backend_agents.is_backend_agent(agent):
+        backend_agents.refresh_status(agent, db)
+        return _agent_response(agent, db)
+
     # Local build phases — runtime doesn't exist in AWS yet, just return DB state
     _local_phases = {"initializing", "creating_credentials", "creating_role", "building_artifact", "creating_ci_resource", "deploying"}
     if agent.deployment_status in _local_phases:
@@ -3738,6 +3752,12 @@ def delete_agent(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Demo admins can only delete agents in the 'demo' group"
             )
+
+    # Modified by cloudsnacks (FORK_PATCHES.md)
+    if backend_agents.is_backend_agent(agent):
+        result = _agent_response(agent, db)
+        backend_agents.delete(agent, cleanup_aws, db)
+        return result
 
     # Test cases and their EvaluationRun history cascade-delete with the
     # agent — on-demand evaluation (unlike the batch evaluation this used to
@@ -4010,6 +4030,11 @@ def purge_agent(
 def refresh_agent(agent_id: int, user: UserInfo = Depends(require_scopes("agent:write")), db: Session = Depends(get_db)) -> AgentResponse:
     """Re-fetch metadata from AgentCore and update the local record."""
     agent = get_agent_or_404(agent_id, db, user)
+
+    # Modified by cloudsnacks (FORK_PATCHES.md)
+    if backend_agents.is_backend_agent(agent):
+        backend_agents.refresh_status(agent, db)
+        return _agent_response(agent, db)
 
     # Harness agents: refresh via get_harness
     if agent.harness_id and agent.source == "harness":
