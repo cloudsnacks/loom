@@ -31,7 +31,7 @@ sync. We merge, never rebase.
 | `NOTICE` | Adds the cloudsnacks line for this fork | n/a |
 | `backend/app/models/agent.py` | `backend` and `backend_ref` columns: which backend an agent runs on, and its reference there | Yes, with `app/backends/` |
 | `backend/app/db.py` | The two columns in `_migrate_add_columns`, so existing databases get them (`backend` defaults to `agentcore`) | Yes, with `app/backends/` |
-| `backend/app/main.py` | Registers `routers/backends.py` (`GET /api/backends`, `GET /api/agents/{id}/backend`), and includes router plugins from the `loom.routers` entry point group after Loom's own routers | Yes, with `app/backends/` and `app/plugins.py` |
+| `backend/app/main.py` | Registers `routers/backends.py` (`GET /api/backends`, `GET /api/agents/{id}/backend`), includes router plugins from the `loom.routers` entry point group after Loom's own routers, and applies the identity provider named in the environment at startup (`services/idp_config.py`), and registers `routers/registry_events.py` | Yes, with `app/backends/`, `app/plugins.py`, `services/idp_config.py` and `services/registry_db.py` |
 | `frontend/src/App.tsx` | Renders what extensions register: their navigation items at the end of each sidebar section, the selected item's page, and the logo and name from branding. The Agents navigation item returns to the agent list from an agent's page | Yes, with `src/extensions/` |
 | `frontend/src/pages/AgentListPage.tsx` | When another backend is registered, the new-agent chooser offers it and opens `BackendAgentForm`. "Add Agent" opens with the installation's default backend (`LOOM_DEFAULT_BACKEND`): its form when that is not AgentCore, with the others offered beside it | Yes, with `app/backends/` |
 | `frontend/src/pages/AgentDetailPage.tsx` | Reads the agent's backend and disables the Evaluations tab, with the reason, when the backend lacks that capability | Yes, with `app/backends/` |
@@ -46,6 +46,9 @@ sync. We merge, never rebase.
 | `backend/app/routers/evaluations.py` | Test-case runs invoke the agent through its backend | Yes, with `app/backends/` |
 | `backend/tests/test_invocations.py`, `test_evaluations.py`, `test_auth.py`, `test_guardrails.py`, `test_model_selection.py` | Patch targets only: the routers no longer import `invoke_agent` or `invoke_harness_stream`, so the mocks patch `app.backends.agentcore.agentcore_service` and `harness_service`. A new upstream test that patches the old router names fails with `AttributeError`; retarget it the same way | Yes, with `app/backends/` |
 | `test_agents_deploy.py`, `test_guardrails.py`, `test_harness.py`, `test_tags.py` in `backend/tests/` | Patch targets only, for the lifecycle calls: `app.routers.agents.create_runtime` and friends became `app.backends.agentcore.deployment_service.*` and `harness_service.*` | Yes, with `app/backends/` |
+| `backend/app/services/registry.py` | `get_registry_client` and `configure_registry` return the database registry when `LOOM_REGISTRY=database` | Yes, with `services/registry_db.py` |
+| `backend/app/routers/registry.py` | A router dependency that notes who is making the request, for the database registry's audit trail | Yes, with `services/registry_db.py` |
+| `backend/app/models/__init__.py` | Imports the registry record models, so their tables are created | Yes, with `services/registry_db.py` |
 
 ## New files
 
@@ -63,3 +66,8 @@ sync. We merge, never rebase.
 | `frontend/tests/backends.test.ts` | Tests for `lib/backends.ts` |
 | `backend/app/backends/agents.py` | Create, status, delete and invoke for an agent on a backend other than AgentCore, through `AgentBackend` only. A `pause` chunk is put to the person through Loom's approval and elicitation events, and the turn continues with `AgentBackend.resume` |
 | `backend/tests/test_backend_agents.py` | Tests for the above, against a recording backend |
+| `backend/app/services/idp_config.py` | The login identity provider from the environment, for an installation nobody can sign in to yet: `LOOM_OIDC_ISSUER_URL` and `LOOM_OIDC_CLIENT_ID` (a public client), with `LOOM_OIDC_NAME`, `LOOM_OIDC_PROVIDER_TYPE`, `LOOM_OIDC_SCOPES`, `LOOM_OIDC_AUDIENCE`, `LOOM_OIDC_GROUP_CLAIM` and `LOOM_OIDC_GROUP_MAPPINGS` (JSON). It is written to `identity_providers` and made active at every start; a provider that is configured but cannot be discovered on a first start stops startup |
+| `backend/tests/test_idp_config.py` | Tests for the above |
+| `backend/app/services/registry_db.py`, `backend/app/models/registry_record.py` | The registry in Loom's own database, for an installation without AWS Agent Registry (`LOOM_REGISTRY=database`): `DatabaseRegistryClient` answers `RegistryClient`'s calls with the same dictionaries and botocore errors, keeps the lifecycle (draft, submit, approve or reject, deprecate) and writes every change to `registry_record_events` with who made it |
+| `backend/app/routers/registry_events.py` | `GET /api/registry/events`: that audit trail |
+| `backend/tests/test_registry_db.py` | Tests for the above, including the registry routes over the database registry |

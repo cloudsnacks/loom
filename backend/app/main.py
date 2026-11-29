@@ -57,6 +57,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.error(f"Failed to initialize database: {e}")
         raise
 
+    # Modified by cloudsnacks (FORK_PATCHES.md): the login identity provider
+    # named in the environment, if any. A provider that is configured but
+    # unusable stops startup, since nobody could sign in.
+    from app.db import SessionLocal as _SessionLocal
+    from app.services.idp_config import apply_configured_idp
+    _idp_session = _SessionLocal()
+    try:
+        apply_configured_idp(_idp_session)
+    finally:
+        _idp_session.close()
+
     # Initialize registry client from site_settings (or env var fallback)
     try:
         from app.services.registry import init_registry_from_db
@@ -119,6 +130,8 @@ app.include_router(logs.router)
 app.include_router(mcp.router)
 app.include_router(memories.router)
 app.include_router(registry.router)
+from app.routers import registry_events  # Modified by cloudsnacks (FORK_PATCHES.md)
+app.include_router(registry_events.router)
 app.include_router(security.router)
 app.include_router(settings.router)
 app.include_router(traces.router)
