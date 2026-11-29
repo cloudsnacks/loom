@@ -10,7 +10,8 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.backends import DEFAULT_BACKEND, backend_for, get_registry
+from app.backends import backend_for, get_registry
+from app.backends.registry import offered_first
 from app.db import get_db
 from app.dependencies.auth import UserInfo, require_scopes
 from app.routers.utils import get_agent_or_404
@@ -44,11 +45,12 @@ class AgentBackendInfo(BaseModel):
 
 @router.get("/api/backends", response_model=list[BackendInfo])
 def list_backends(user: UserInfo = Depends(require_scopes("agent:read"))) -> list[BackendInfo]:
+    default = offered_first()
     return [
         BackendInfo(
             kind=b.kind,
             display_name=b.display_name,
-            default=b.kind == DEFAULT_BACKEND,
+            default=b.kind == default,
             capabilities=b.capabilities().as_list(),
             option_fields=[OptionFieldInfo(**asdict(f)) for f in getattr(b, "option_fields", lambda: ())()],
         )

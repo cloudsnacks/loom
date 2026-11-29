@@ -18,7 +18,7 @@ import { AgentWizardChooser } from "@/components/AgentWizardChooser";
 // Modified by cloudsnacks (FORK_PATCHES.md): agents can be created on other backends.
 import { BackendAgentForm } from "@/components/BackendAgentForm";
 import { createBackendAgent, listBackends } from "@/api/backends";
-import { otherBackends, type BackendAgentRequest, type BackendInfo } from "@/lib/backends";
+import { alternativesTo, GUIDED_BACKEND, leadingFormBackend, type BackendAgentRequest, type BackendInfo } from "@/lib/backends";
 import { AgentCard } from "@/components/AgentCard";
 import { ViewModeToggle } from "@/components/ViewModeToggle";
 import { StatusPill } from "@/components/StatusPill";
@@ -81,6 +81,25 @@ export function AgentListPage({
   const [backends, setBackends] = useState<BackendInfo[]>([]);
   const [chosenBackend, setChosenBackend] = useState<BackendInfo | null>(null);
   useEffect(() => { listBackends().then(setBackends).catch(() => setBackends([])); }, []);
+  // The installation's default backend leads: its form when it is not AgentCore, else the chooser.
+  const leadBackend = leadingFormBackend(backends);
+  const openLead = () => {
+    setChosenBackend(leadBackend);
+    setWizardStage(leadBackend ? "backend" : "chooser");
+  };
+  const chooseBackend = (b: BackendInfo) => {
+    if (b.kind === GUIDED_BACKEND) {
+      setWizardStage("chooser");
+    } else {
+      setChosenBackend(b);
+      setWizardStage("backend");
+    }
+  };
+  const backendChoices = wizardStage === "chooser"
+    ? alternativesTo(backends, GUIDED_BACKEND)
+    : wizardStage === "backend" && chosenBackend && chosenBackend === leadBackend
+      ? alternativesTo(backends, chosenBackend.kind)
+      : [];
   const handleCreateOnBackend = async (request: BackendAgentRequest) => {
     if (user && browserSessionId) trackAction(user.username ?? user.sub, browserSessionId, 'agent', 'deploy', request.name);
     const created = await createBackendAgent(request);
@@ -208,7 +227,7 @@ export function AgentListPage({
             <SortButton direction={agentSortDir} onClick={() => setAgentSortDir(toggleSortDirection("builder-agents", agentSortDir))} />
             <Button
               size="sm"
-              onClick={() => setWizardStage(wizardStage === "closed" ? "chooser" : "closed")}
+              onClick={() => (wizardStage === "closed" ? openLead() : setWizardStage("closed"))}
               disabled={readOnly}
             >
               <Plus className="h-3.5 w-3.5 mr-1" />
@@ -218,12 +237,12 @@ export function AgentListPage({
         </div>
 
         {/* R1: chooser between the guided wizard and manifest import. */}
-        {wizardStage === "chooser" && otherBackends(backends).length > 0 && (
+        {backendChoices.length > 0 && (
           <Card className="p-4">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs text-muted-foreground">Or create it on another backend:</span>
-              {otherBackends(backends).map((b) => (
-                <Button key={b.kind} size="sm" variant="outline" onClick={() => { setChosenBackend(b); setWizardStage("backend"); }}>
+              {backendChoices.map((b) => (
+                <Button key={b.kind} size="sm" variant="outline" onClick={() => chooseBackend(b)}>
                   {b.display_name}
                 </Button>
               ))}
@@ -233,9 +252,10 @@ export function AgentListPage({
         {wizardStage === "backend" && chosenBackend && (
           <Card className="p-4">
             <BackendAgentForm
+              key={chosenBackend.kind}
               backend={chosenBackend}
               onSubmit={handleCreateOnBackend}
-              onCancel={() => setWizardStage("chooser")}
+              onCancel={() => (chosenBackend === leadBackend ? setWizardStage("closed") : openLead())}
               groupRestriction={groupRestriction}
               ownerRestriction={ownerRestriction}
             />

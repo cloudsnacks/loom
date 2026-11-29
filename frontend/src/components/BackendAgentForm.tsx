@@ -14,7 +14,7 @@ interface BackendAgentFormProps {
   ownerRestriction?: string;
 }
 
-/** Create an agent on a backend other than the default, which has its own guided wizard. */
+/** Create an agent on a backend other than AgentCore, which has its own guided wizard. */
 export function BackendAgentForm({ backend, onSubmit, onCancel, groupRestriction, ownerRestriction }: BackendAgentFormProps) {
   const kinds = agentKinds(backend);
   const [managed, setManaged] = useState(kinds[0] ?? true);

@@ -6,7 +6,8 @@ import {
   agentKinds,
   buildBackendAgentRequest,
   optionFieldsFor,
-  otherBackends,
+  alternativesTo,
+  leadingFormBackend,
   supports,
   unavailableReason,
   type BackendAgentForm,
@@ -26,9 +27,17 @@ const form: BackendAgentForm = {
   modelId: "claude", instructions: "Answer support questions.", tags: { "loom:group": "demo" }, optionsJson: "",
 };
 
-test("only non-default backends are offered as a choice", () => {
-  assert.deepEqual(otherBackends([agentcore]), []);
-  assert.deepEqual(otherBackends([agentcore, kagent]), [kagent]);
+test("the other backends are offered beside the one shown", () => {
+  assert.deepEqual(alternativesTo([agentcore], "agentcore"), []);
+  assert.deepEqual(alternativesTo([agentcore, kagent], "agentcore"), [kagent]);
+  assert.deepEqual(alternativesTo([agentcore, kagent], "kagent"), [agentcore]);
+});
+
+test("a default backend other than AgentCore leads with its form", () => {
+  assert.equal(leadingFormBackend([]), null);
+  assert.equal(leadingFormBackend([agentcore, kagent]), null);
+  const lead = { ...kagent, default: true };
+  assert.equal(leadingFormBackend([{ ...agentcore, default: false }, lead]), lead);
 });
 
 test("a capability the backend lacks has a reason; an unknown backend greys nothing out", () => {

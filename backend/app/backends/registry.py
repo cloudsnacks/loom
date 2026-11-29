@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from importlib.metadata import entry_points
 from threading import Lock
 from typing import Any, Callable
@@ -18,7 +19,9 @@ from app.backends.base import AgentBackend, BackendRef
 
 logger = logging.getLogger(__name__)
 
+# The backend of an agent row that names none, and of a create request that names none.
 DEFAULT_BACKEND = "agentcore"
+DEFAULT_BACKEND_ENV = "LOOM_DEFAULT_BACKEND"
 ENTRY_POINT_GROUP = "loom.backends"
 
 BackendFactory = Callable[[], AgentBackend]
@@ -98,6 +101,22 @@ def reset_registry(registry: BackendRegistry | None = None) -> None:
     global _registry
     with _lock:
         _registry = registry
+
+
+def offered_first() -> str:
+    """The kind of backend a new agent is offered first.
+
+    ``LOOM_DEFAULT_BACKEND`` names it, for an installation that leads with a
+    backend other than AgentCore. It changes what the create form opens with,
+    not what an agent row or a request without a backend means.
+    """
+    kind = os.getenv(DEFAULT_BACKEND_ENV, "").strip()
+    if not kind:
+        return DEFAULT_BACKEND
+    if kind not in get_registry().kinds():
+        logger.warning("%s names %r, which is not a registered backend; using %r", DEFAULT_BACKEND_ENV, kind, DEFAULT_BACKEND)
+        return DEFAULT_BACKEND
+    return kind
 
 
 def ref_for(agent: Any) -> BackendRef:

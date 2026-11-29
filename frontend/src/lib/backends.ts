@@ -63,9 +63,18 @@ export interface BackendAgentRequest {
   backend_options?: Record<string, unknown>;
 }
 
-/** The backends other than the default one. The wizard offers a choice only when there are any. */
-export function otherBackends(backends: BackendInfo[]): BackendInfo[] {
-  return backends.filter((b) => !b.default);
+/** The backend whose agents are created with the guided wizard; every other one uses BackendAgentForm. */
+export const GUIDED_BACKEND = "agentcore";
+
+/** The backend "Add Agent" opens a form for, or null when it opens the guided wizard. */
+export function leadingFormBackend(backends: BackendInfo[]): BackendInfo | null {
+  const lead = backends.find((b) => b.default);
+  return lead && lead.kind !== GUIDED_BACKEND ? lead : null;
+}
+
+/** The backends offered beside the one being shown. */
+export function alternativesTo(backends: BackendInfo[], kind: string): BackendInfo[] {
+  return backends.filter((b) => b.kind !== kind);
 }
 
 export function supports(backend: { capabilities: string[] } | null | undefined, capability: string): boolean {

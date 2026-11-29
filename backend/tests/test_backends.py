@@ -341,6 +341,18 @@ class TestBackendsRouter(unittest.TestCase):
         # A backend that defines no option fields has none.
         self.assertEqual(body["agentcore"]["option_fields"], [])
 
+    def test_the_default_backend_is_configurable(self) -> None:
+        def default() -> list[str]:
+            return [b["kind"] for b in self.client.get("/api/backends").json() if b["default"]]
+
+        with patch.dict("os.environ", {"LOOM_DEFAULT_BACKEND": "fake"}):
+            self.assertEqual(default(), ["fake"])
+            # It changes what is offered first, not what an agent without a backend runs on.
+            agent = self._agent()
+            self.assertEqual(self.client.get(f"/api/agents/{agent.id}/backend").json()["kind"], "agentcore")
+        with patch.dict("os.environ", {"LOOM_DEFAULT_BACKEND": "not-installed"}):
+            self.assertEqual(default(), ["agentcore"])
+
     def test_new_agent_defaults_to_agentcore(self) -> None:
         agent = self._agent()
         self.assertEqual(agent.backend, "agentcore")
