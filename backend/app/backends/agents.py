@@ -66,6 +66,53 @@ def _apply_status(agent: Agent, deployment_status: DeploymentStatus) -> None:
         agent.endpoint_status = "READY"
 
 
+def _register(agent: Agent) -> None:
+    """Give a ready agent a draft registry record, as an AgentCore agent gets one when it deploys.
+
+    Does nothing without a registry. A failure is logged and tried again at
+    the next status read: the agent runs whether or not it is registered.
+    """
+    if agent.status != "READY" or agent.registry_record_id:
+        return
+    from app.services.registry import get_registry_client
+
+    client = get_registry_client()
+    if not client.registry_id:
+        return
+    try:
+        descriptors = client.build_agent_descriptors(agent)
+        # The card Loom builds names AgentCore's invoke URL; this agent is reached at its backend.
+        card = json.loads(descriptors["a2aAgentCard"]["data"])
+        card["url"] = agent.arn
+        descriptors["a2aAgentCard"]["data"] = json.dumps(card)
+        created = client.create_record(
+            # Names are unique in the registry, and only per backend among agents.
+            name=f"{agent.backend}-{agent.name}",
+            display_name=agent.name,
+            record_type="AGENT",
+            descriptors=descriptors,
+            record_version="1",
+            description=agent.description,
+        )
+        record_id = created.get("recordId", "")
+        if record_id:
+            agent.registry_record_id = record_id
+            agent.registry_status = client.wait_for_record(record_id).get("status", "DRAFT")
+    except Exception as exc:
+        logger.warning("Could not register agent %s in the registry: %s", agent.id, exc)
+
+
+def _unregister(agent: Agent) -> None:
+    if not agent.registry_record_id:
+        return
+    from app.services.registry import get_registry_client
+
+    try:
+        get_registry_client().delete_record(agent.registry_record_id)
+    except Exception as exc:
+        logger.warning("Could not delete the registry record of agent %s: %s", agent.id, exc)
+
+
 def create(request: Any, system_prompt: str, tags: dict[str, str], db: Session) -> Agent:
     """Deploy the agent an ``AgentCreateRequest`` describes on ``request.backend``."""
     if not request.name:
@@ -132,6 +179,7 @@ def create(request: Any, system_prompt: str, tags: dict[str, str], db: Session) 
         is_secret=False,
         source="env_var",
     ))
+    _register(agent)
     db.commit()
     db.refresh(agent)
     return agent
@@ -146,6 +194,7 @@ def refresh_status(agent: Agent, db: Session) -> None:
     backend, ref = backend_for(agent)
     try:
         _apply_status(agent, backend.status(ref))
+        _register(agent)
     except Exception as exc:
         logger.warning("Failed to read status of agent %s on %s: %s", agent.id, backend.kind, exc)
         if agent.status == "DELETING":
@@ -180,6 +229,7 @@ def delete(agent: Agent, cleanup: bool, db: Session) -> None:
             backend.delete(ref)
         except BackendError as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail=f"Failed to delete agent: {exc}") from exc
+    _unregister(agent)
     _remove(agent, db)
 
 

@@ -212,6 +212,37 @@ class TestBackendAgents(unittest.TestCase):
         body = self.client.get(f"/api/agents/{agent_id}/status").json()
         self.assertEqual(body["status"], "FAILED")  # unchanged when the backend cannot be read
 
+    def test_a_ready_agent_gets_a_draft_registry_record_and_loses_it_when_deleted(self) -> None:
+        from app.services.registry_db import DatabaseRegistryClient
+
+        registry = DatabaseRegistryClient(session_factory=self.Session)
+        with patch("app.services.registry.get_registry_client", return_value=registry):
+            agent_id = self._create().json()["id"]
+            self.assertEqual(registry.list_records()["registryRecords"], [])  # still being created
+
+            self.backend.state = DeploymentState.READY
+            body = self.client.get(f"/api/agents/{agent_id}/status").json()
+            self.assertEqual(body["registry_status"], "DRAFT")
+            (record,) = registry.list_records()["registryRecords"]
+            self.assertEqual(
+                (record["recordId"], record["name"], record["displayName"], record["recordType"]),
+                (body["registry_record_id"], "fake-support_bot", "support_bot", "AGENT"),
+            )
+            self.assertEqual(json.loads(record["descriptors"]["a2aAgentCard"]["data"])["url"], "fake://support_bot/ns")
+
+            # Reading the status again does not register it twice.
+            self.client.get(f"/api/agents/{agent_id}/status")
+            self.assertEqual(len(registry.list_records()["registryRecords"]), 1)
+
+            self.assertEqual(self.client.delete(f"/api/agents/{agent_id}").status_code, 200)
+            self.assertEqual(registry.list_records()["registryRecords"], [])
+
+    def test_without_a_registry_nothing_is_registered(self) -> None:
+        agent_id = self._create().json()["id"]
+        self.backend.state = DeploymentState.READY
+        body = self.client.get(f"/api/agents/{agent_id}/status").json()
+        self.assertEqual((body["status"], body["registry_record_id"], body["registry_status"]), ("READY", None, None))
+
     def test_delete_from_loom_only_leaves_the_backend_alone(self) -> None:
         agent_id = self._create().json()["id"]
         self.assertEqual(self.client.delete(f"/api/agents/{agent_id}").status_code, 200)
