@@ -153,6 +153,9 @@ class OptionField:
     so a person does not write them as JSON. ``kind`` is ``text`` or ``list``
     (one entry per line). ``managed`` limits a field to managed agents
     (``True``) or to agents with their own code (``False``).
+
+    A backend may also define ``models() -> Sequence[str]``: the models an agent
+    on it can use. The form then offers them instead of a free-text model.
     """
 
     name: str

@@ -63,6 +63,13 @@ class FakeBackend:
     def option_fields(self):
         return (OptionField(name="image", label="Image", required=True, managed=False),)
 
+    def models(self):
+        if self.models_fail:
+            raise RuntimeError("unreachable")
+        return ["small", "large"]
+
+    models_fail = False
+
 
 class TestRegistry(unittest.TestCase):
     def test_register_and_get(self) -> None:
@@ -340,6 +347,13 @@ class TestBackendsRouter(unittest.TestCase):
         }])
         # A backend that defines no option fields has none.
         self.assertEqual(body["agentcore"]["option_fields"], [])
+        self.assertEqual(body["fake"]["models"], ["small", "large"])
+        self.assertEqual(body["agentcore"]["models"], [])
+
+    def test_a_backend_that_cannot_list_its_models_offers_none(self) -> None:
+        with patch.object(FakeBackend, "models_fail", True):
+            body = {b["kind"]: b for b in self.client.get("/api/backends").json()}
+        self.assertEqual(body["fake"]["models"], [])
 
     def test_the_default_backend_is_configurable(self) -> None:
         def default() -> list[str]:

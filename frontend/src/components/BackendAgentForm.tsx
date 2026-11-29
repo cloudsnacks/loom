@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { ResourceTagFields } from "@/components/ResourceTagFields";
 import { agentKinds, buildBackendAgentRequest, optionFieldsFor, type BackendAgentRequest, type BackendInfo } from "@/lib/backends";
@@ -20,7 +21,10 @@ export function BackendAgentForm({ backend, onSubmit, onCancel, groupRestriction
   const [managed, setManaged] = useState(kinds[0] ?? true);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [modelId, setModelId] = useState("");
+  const models = backend.models ?? [];
+  const [chosenModel, setModelId] = useState("");
+  // A managed agent needs a model, so the first one offered is preselected.
+  const modelId = chosenModel || (managed ? models[0] ?? "" : "");
   const [instructions, setInstructions] = useState("");
   const [optionsJson, setOptionsJson] = useState("");
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
@@ -84,7 +88,16 @@ export function BackendAgentForm({ backend, onSubmit, onCancel, groupRestriction
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="backend-agent-model" className="text-xs">Model{managed ? "" : " (optional)"}</Label>
-          <Input id="backend-agent-model" value={modelId} onChange={(e) => setModelId(e.target.value)} />
+          {models.length > 0 ? (
+            <Select value={modelId} onValueChange={setModelId}>
+              <SelectTrigger id="backend-agent-model" className="w-full"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {models.map((m) => <SelectItem key={m} value={m}>{m}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          ) : (
+            <Input id="backend-agent-model" value={modelId} onChange={(e) => setModelId(e.target.value)} />
+          )}
         </div>
       </div>
 

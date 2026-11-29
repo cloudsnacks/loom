@@ -4,6 +4,7 @@ The frontend reads these to offer a backend when an agent is created and to
 show a capability an agent's backend lacks as unavailable.
 """
 
+import logging
 from dataclasses import asdict
 
 from fastapi import APIRouter, Depends
@@ -17,6 +18,7 @@ from app.dependencies.auth import UserInfo, require_scopes
 from app.routers.utils import get_agent_or_404
 
 router = APIRouter(tags=["backends"])
+logger = logging.getLogger(__name__)
 
 
 class OptionFieldInfo(BaseModel):
@@ -34,6 +36,7 @@ class BackendInfo(BaseModel):
     default: bool
     capabilities: list[str]
     option_fields: list[OptionFieldInfo] = []
+    models: list[str] = []
 
 
 class AgentBackendInfo(BaseModel):
@@ -41,6 +44,16 @@ class AgentBackendInfo(BaseModel):
     kind: str
     display_name: str
     capabilities: list[str]
+
+
+def _models(backend: object) -> list[str]:
+    """The models the backend offers. None when it lists none or cannot be reached,
+    so the form falls back to a free-text model."""
+    try:
+        return list(getattr(backend, "models", lambda: ())())
+    except Exception:
+        logger.warning("Backend %s could not list its models", getattr(backend, "kind", "?"), exc_info=True)
+        return []
 
 
 @router.get("/api/backends", response_model=list[BackendInfo])
@@ -53,6 +66,7 @@ def list_backends(user: UserInfo = Depends(require_scopes("agent:read"))) -> lis
             default=b.kind == default,
             capabilities=b.capabilities().as_list(),
             option_fields=[OptionFieldInfo(**asdict(f)) for f in getattr(b, "option_fields", lambda: ())()],
+            models=_models(b),
         )
         for b in get_registry().all()
     ]

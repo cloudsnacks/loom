@@ -22,6 +22,8 @@ export interface BackendInfo {
   default: boolean;
   capabilities: string[];
   option_fields?: OptionField[];
+  /** The models an agent on it can use; empty when the backend lists none. */
+  models?: string[];
 }
 
 export interface AgentBackendInfo {
