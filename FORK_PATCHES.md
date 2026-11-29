@@ -37,6 +37,7 @@ sync. We merge, never rebase.
 | `frontend/vite.config.ts` | `LOOM_EXTENSIONS_ENTRY` replaces `src/extensions/installed.ts` with a build's own module | Yes, with `src/extensions/` |
 | `backend/app/routers/invocations.py` | Invokes and resumes agents through `backend_for(agent).invoke` instead of `invoke_agent`, `invoke_harness_stream` and `resume_harness_stream` | Yes, with `app/backends/` |
 | `backend/app/routers/agents.py` | Creates, updates, reads and deletes runtimes and harnesses through the agent's backend (`deploy`, `update`, `status`, `delete`) instead of `create_runtime`, `update_runtime`, `get_runtime`, `delete_runtime` and the harness equivalents. The preparation around those calls (IAM, artifacts, credential providers, endpoints) and the delete poll in `_delete_agent_background` are unchanged | Yes, with `app/backends/` |
+| `backend/app/routers/agents.py`, `backend/app/routers/invocations.py` | Hand over to `app/backends/agents.py` when an agent's backend is not AgentCore: at the top of create (the request gains `backend` and `backend_options`), status, refresh and delete, and at the invoke dispatch | Yes, with `app/backends/` |
 | `backend/app/routers/evaluations.py` | Test-case runs invoke the agent through its backend | Yes, with `app/backends/` |
 | `backend/tests/test_invocations.py`, `test_evaluations.py`, `test_auth.py`, `test_guardrails.py`, `test_model_selection.py` | Patch targets only: the routers no longer import `invoke_agent` or `invoke_harness_stream`, so the mocks patch `app.backends.agentcore.agentcore_service` and `harness_service`. A new upstream test that patches the old router names fails with `AttributeError`; retarget it the same way | Yes, with `app/backends/` |
 | `test_agents_deploy.py`, `test_guardrails.py`, `test_harness.py`, `test_tags.py` in `backend/tests/` | Patch targets only, for the lifecycle calls: `app.routers.agents.create_runtime` and friends became `app.backends.agentcore.deployment_service.*` and `harness_service.*` | Yes, with `app/backends/` |
@@ -52,3 +53,5 @@ sync. We merge, never rebase.
 | `backend/tests/test_plugins.py` | Tests for router plugins |
 | `frontend/src/extensions/` | The frontend extension registry (navigation items with pages, branding, named slots), the `ExtensionSlot` component, and `installed.ts`, the module a build replaces to register its extensions |
 | `frontend/tests/extensions.test.ts` | Tests for the registry |
+| `backend/app/backends/agents.py` | Create, status, delete and invoke for an agent on a backend other than AgentCore, through `AgentBackend` only |
+| `backend/tests/test_backend_agents.py` | Tests for the above, against a recording backend |

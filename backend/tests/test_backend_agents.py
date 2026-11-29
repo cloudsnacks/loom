@@ -1,0 +1,258 @@
+"""Agents on a backend other than the default: create, status, delete and invoke."""
+
+import json
+import unittest
+from typing import Any, Iterator
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.backends import (
+    AgentSpec,
+    BackendError,
+    BackendRef,
+    BackendRegistry,
+    Capabilities,
+    Capability,
+    Deployment,
+    DeploymentState,
+    DeploymentStatus,
+    InvokeRequest,
+)
+from app.backends.agentcore import AgentCoreBackend
+from app.backends.registry import reset_registry
+from app.db import Base, get_db
+from app.main import app
+from app.models.agent import Agent
+from app.models.config_entry import ConfigEntry
+from app.models.invocation import Invocation
+from app.models.session import InvocationSession
+from app.models.tag_policy import TagPolicy
+
+
+class RecordingBackend:
+    """A backend that keeps what it is asked and answers as it is told."""
+
+    kind = "fake"
+    display_name = "Fake"
+
+    def __init__(self) -> None:
+        self.supported = {Capability.INVOKE, Capability.MANAGED_NO_CODE}
+        self.deployed: list[AgentSpec] = []
+        self.deleted: list[BackendRef] = []
+        self.invoked: list[tuple[BackendRef, InvokeRequest]] = []
+        self.state = DeploymentState.CREATING
+        self.fail: str | None = None
+        self.chunks: list[dict[str, Any]] = [
+            {"type": "text", "content": "Hel"},
+            {"type": "structured", "content": {"tool_use": {"name": "search"}}},
+            {"type": "text", "content": "lo"},
+            {"type": "metadata", "content": {"input_tokens": 12, "output_tokens": 3}},
+        ]
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities(frozenset(self.supported))
+
+    def _check(self, operation: str) -> None:
+        if self.fail == operation:
+            raise BackendError(f"{operation} refused")
+
+    def deploy(self, spec: AgentSpec) -> Deployment:
+        self._check("deploy")
+        self.deployed.append(spec)
+        ref = BackendRef(self.kind, {"namespace": "ns", "name": spec.name})
+        return Deployment(ref=ref, status=DeploymentStatus(self.state))
+
+    def update(self, ref: BackendRef, spec: AgentSpec) -> Deployment:
+        raise NotImplementedError
+
+    def status(self, ref: BackendRef) -> DeploymentStatus:
+        self._check("status")
+        return DeploymentStatus(self.state, reason="no model" if self.state == DeploymentState.FAILED else None)
+
+    def delete(self, ref: BackendRef) -> None:
+        self._check("delete")
+        self.deleted.append(ref)
+
+    def invoke(self, ref: BackendRef, request: InvokeRequest) -> Iterator[dict[str, Any]]:
+        self.invoked.append((ref, request))
+        for chunk in self.chunks:
+            yield chunk
+        self._check("invoke")
+
+
+def _events(body: str) -> list[tuple[str, dict[str, Any]]]:
+    events = []
+    for block in body.strip().split("\n\n"):
+        name, data = block.split("\n", 1)
+        events.append((name.removeprefix("event: "), json.loads(data.removeprefix("data: "))))
+    return events
+
+
+class TestBackendAgents(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
+        )
+        Base.metadata.create_all(bind=cls.engine)
+        cls.Session = sessionmaker(autocommit=False, autoflush=False, bind=cls.engine)
+
+    def setUp(self) -> None:
+        self.db = self.Session()
+
+        def override_get_db():
+            yield self.db
+
+        self.db.add(TagPolicy(key="loom:group", required=True))
+        self.db.commit()
+        app.dependency_overrides[get_db] = override_get_db
+        self.backend = RecordingBackend()
+        registry = BackendRegistry()
+        registry.register(AgentCoreBackend())
+        registry.register(self.backend)
+        reset_registry(registry)
+        self.client = TestClient(app)
+
+    def tearDown(self) -> None:
+        app.dependency_overrides.pop(get_db, None)
+        reset_registry(None)
+        self.db.rollback()
+        for model in (Invocation, InvocationSession, ConfigEntry, Agent, TagPolicy):
+            self.db.query(model).delete()
+        self.db.commit()
+        self.db.close()
+
+    def _create(self, **overrides: Any):
+        body = {
+            "source": "harness",
+            "backend": "fake",
+            "name": "support_bot",
+            "description": "Answers support questions",
+            "model_id": "claude",
+            "agent_description": "You answer support questions.",
+            "tags": {"loom:group": "demo"},
+            "backend_options": {"namespace": "acme"},
+        }
+        body.update(overrides)
+        return self.client.post("/api/agents", json=body)
+
+    def test_create_deploys_on_the_backend_and_stores_its_reference(self) -> None:
+        response = self._create()
+        self.assertEqual(response.status_code, 201, response.text)
+        body = response.json()
+        self.assertEqual(body["name"], "support_bot")
+        self.assertEqual(body["source"], "backend")
+        self.assertEqual(body["status"], "CREATING")
+        self.assertEqual(body["deployment_status"], "deployed")
+        self.assertEqual(body["arn"], "fake://support_bot/ns")
+        self.assertEqual(body["model_id"], "claude")
+        self.assertEqual(body["tags"]["loom:group"], "demo")
+
+        (spec,) = self.backend.deployed
+        self.assertTrue(spec.managed)
+        self.assertEqual((spec.name, spec.description), ("support_bot", "Answers support questions"))
+        self.assertEqual(spec.options["model_id"], "claude")
+        self.assertEqual(spec.options["namespace"], "acme")
+        self.assertIn("You answer support questions.", spec.options["system_prompt"])
+
+        agent = self.db.query(Agent).one()
+        self.assertEqual(agent.backend, "fake")
+        self.assertEqual(json.loads(agent.backend_ref), {"namespace": "ns", "name": "support_bot"})
+        described = self.client.get(f"/api/agents/{agent.id}/backend").json()
+        self.assertEqual(described["kind"], "fake")
+
+    def test_create_refuses_what_the_backend_cannot_do(self) -> None:
+        self.assertEqual(self._create(backend="nope").status_code, 400)
+        response = self._create(source="deploy")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("custom code", response.json()["detail"])
+        self.assertEqual(self._create(tags=None).status_code, 400)
+        self.assertEqual(self.backend.deployed, [])
+
+    def test_a_second_agent_with_the_name_is_refused(self) -> None:
+        self.assertEqual(self._create().status_code, 201)
+        self.assertEqual(self._create().status_code, 409)
+        self.assertEqual(len(self.backend.deployed), 1)
+
+    def test_a_failed_deploy_leaves_no_agent(self) -> None:
+        self.backend.fail = "deploy"
+        response = self._create()
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("deploy refused", response.json()["detail"])
+        self.assertEqual(self.db.query(Agent).count(), 0)
+
+    def test_status_and_refresh_read_the_backend(self) -> None:
+        agent_id = self._create().json()["id"]
+        self.backend.state = DeploymentState.READY
+        body = self.client.get(f"/api/agents/{agent_id}/status").json()
+        self.assertEqual((body["status"], body["endpoint_status"]), ("READY", "READY"))
+
+        self.backend.state = DeploymentState.FAILED
+        body = self.client.post(f"/api/agents/{agent_id}/refresh").json()
+        self.assertEqual((body["status"], body["deployment_status"], body["status_reason"]),
+                         ("FAILED", "failed", "no model"))
+
+        self.backend.fail = "status"
+        body = self.client.get(f"/api/agents/{agent_id}/status").json()
+        self.assertEqual(body["status"], "FAILED")  # unchanged when the backend cannot be read
+
+    def test_delete_from_loom_only_leaves_the_backend_alone(self) -> None:
+        agent_id = self._create().json()["id"]
+        self.assertEqual(self.client.delete(f"/api/agents/{agent_id}").status_code, 200)
+        self.assertEqual(self.backend.deleted, [])
+        self.assertEqual(self.db.query(Agent).count(), 0)
+
+    def test_delete_with_cleanup_deletes_on_the_backend(self) -> None:
+        agent_id = self._create().json()["id"]
+        self.assertEqual(self.client.delete(f"/api/agents/{agent_id}?cleanup_aws=true").status_code, 200)
+        self.assertEqual(self.backend.deleted, [BackendRef("fake", {"namespace": "ns", "name": "support_bot"})])
+        self.assertEqual(self.db.query(Agent).count(), 0)
+
+    def test_a_refused_delete_keeps_the_agent(self) -> None:
+        agent_id = self._create().json()["id"]
+        self.backend.fail = "delete"
+        self.assertEqual(self.client.delete(f"/api/agents/{agent_id}?cleanup_aws=true").status_code, 502)
+        self.assertEqual(self.db.query(Agent).count(), 1)
+
+    def test_invoke_streams_the_backends_chunks(self) -> None:
+        agent_id = self._create().json()["id"]
+        response = self.client.post(f"/api/agents/{agent_id}/invoke", json={"prompt": "Hi", "qualifier": "DEFAULT"})
+        self.assertEqual(response.status_code, 200, response.text)
+        events = _events(response.text)
+        self.assertEqual([name for name, _ in events], ["session_start", "chunk", "tool_use", "chunk", "session_end"])
+        self.assertEqual([data["text"] for name, data in events if name == "chunk"], ["Hel", "lo"])
+        self.assertEqual(events[2][1], {"name": "search"})
+        end = events[-1][1]
+        self.assertEqual((end["input_tokens"], end["output_tokens"]), (12, 3))
+
+        (ref, request), = self.backend.invoked
+        self.assertEqual(ref, BackendRef("fake", {"namespace": "ns", "name": "support_bot"}))
+        self.assertEqual(request.prompt, "Hi")
+        self.assertEqual(request.session_id, end["session_id"])
+
+        invocation = self.db.query(Invocation).one()
+        self.assertEqual((invocation.status, invocation.response_text), ("complete", "Hello"))
+        self.assertEqual((invocation.input_tokens, invocation.output_tokens), (12, 3))
+
+        # The same session continues on the backend under the same id.
+        self.client.post(
+            f"/api/agents/{agent_id}/invoke",
+            json={"prompt": "More", "qualifier": "DEFAULT", "session_id": end["session_id"]},
+        )
+        self.assertEqual(self.backend.invoked[1][1].session_id, end["session_id"])
+
+    def test_a_failed_invoke_ends_with_an_error_event(self) -> None:
+        agent_id = self._create().json()["id"]
+        self.backend.fail = "invoke"
+        response = self.client.post(f"/api/agents/{agent_id}/invoke", json={"prompt": "Hi", "qualifier": "DEFAULT"})
+        events = _events(response.text)
+        self.assertEqual(events[-1][0], "error")
+        self.assertIn("invoke refused", events[-1][1]["message"])
+        self.assertEqual(self.db.query(Invocation).one().status, "error")
+
+
+if __name__ == "__main__":
+    unittest.main()
