@@ -133,6 +133,8 @@ const ALL_SCOPES = new Set<Scope>([
 ]);
 const EMPTY_SCOPES = new Set<Scope>();
 
+const LOCAL_DEV_USER: CognitoUser = { sub: "local-dev", username: "local-dev", groups: ["t-admin", "g-admins-super"] };
+
 const AuthContext = createContext<AuthContextValue>({
   isAuthenticated: false,
   isLoading: true,
@@ -619,7 +621,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       value={{
         isAuthenticated: isLoading ? false : isConfigured ? tokens !== null : true,
         isLoading,
-        user,
+        // Modified by cloudsnacks (FORK_PATCHES.md): with no identity provider the backend treats the
+        // caller as a super-admin, so the user carries those groups instead of none.
+        user: isConfigured ? user : LOCAL_DEV_USER,
         accessToken: tokens?.accessToken ?? null,
         scopes,
         hasScope,

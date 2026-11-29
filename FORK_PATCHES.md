@@ -35,6 +35,7 @@ sync. We merge, never rebase.
 | `frontend/src/App.tsx` | Renders what extensions register: their navigation items at the end of each sidebar section, the selected item's page, and the logo and name from branding | Yes, with `src/extensions/` |
 | `frontend/src/pages/AgentListPage.tsx` | When another backend is registered, the new-agent chooser offers it and opens `BackendAgentForm` | Yes, with `app/backends/` |
 | `frontend/src/pages/AgentDetailPage.tsx` | Reads the agent's backend and disables the Evaluations tab, with the reason, when the backend lacks that capability | Yes, with `app/backends/` |
+| `frontend/src/contexts/AuthContext.tsx` | With no identity provider configured, the user carries the super-admin groups the backend already assumes for the local-dev bypass, so agents with a `loom:group` tag can be invoked | Yes |
 | `frontend/src/api/types.ts` | `AgentResponse.source` can be `"backend"` | Yes, with `app/backends/` |
 | `frontend/src/main.tsx` | Imports `@/extensions/installed` before the app renders and sets the document title from branding | Yes, with `src/extensions/` |
 | `frontend/vite.config.ts` | `LOOM_EXTENSIONS_ENTRY` replaces `src/extensions/installed.ts` with a build's own module | Yes, with `src/extensions/` |
