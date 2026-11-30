@@ -120,6 +120,10 @@ class TestInternalIdpHosts(unittest.TestCase):
             request = self._get("https://localhost:8443/x", "127.0.0.1")
         self.assertEqual(request.url.host, "127.0.0.1")
 
+    def test_a_port_in_the_url_is_sent_in_the_host_header(self) -> None:
+        self.assertEqual(self._get("https://idp.example.com:8443/x", "93.184.216.34").headers["Host"], "idp.example.com:8443")
+        self.assertEqual(self._get("https://idp.example.com/x", "93.184.216.34").headers["Host"], "idp.example.com")
+
     def test_a_named_host_still_needs_https(self) -> None:
         with patch.dict("os.environ", {"LOOM_INTERNAL_IDP_HOSTS": "idp.internal"}):
             with self.assertRaises(SSRFBlockedError):

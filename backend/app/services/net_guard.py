@@ -215,7 +215,9 @@ def _build_pinned_request(
     pinned_url = parsed._replace(netloc=pinned_netloc).geturl()
 
     request_headers = dict(headers or {})
-    request_headers.setdefault("Host", parsed.hostname)
+    # Modified by cloudsnacks (FORK_PATCHES.md): a port in the URL belongs in Host. A provider
+    # that builds the URLs in its discovery document from Host otherwise names the wrong port.
+    request_headers.setdefault("Host", f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname)
 
     extensions = {"sni_hostname": parsed.hostname} if parsed.scheme == "https" else {}
     return httpx.Request(

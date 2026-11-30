@@ -80,7 +80,8 @@ class TestRequestTimeGuard(unittest.TestCase):
         self.assertEqual([r.url.path for r in sent], ["/key/delete", "/key/generate"])
         for request in sent:
             self.assertEqual(request.url.host, "10.0.0.5")
-            self.assertEqual(request.headers["host"], "litellm.internal")
+            # Modified by cloudsnacks (FORK_PATCHES.md): the URL's port is part of Host.
+            self.assertEqual(request.headers["host"], "litellm.internal:4000")
             self.assertEqual(request.headers["authorization"], "Bearer sk-master")
 
     def test_vend_does_not_follow_redirects(self, _setting) -> None:

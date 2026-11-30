@@ -33,12 +33,19 @@ def _get_jwks(jwks_url: str) -> dict[str, Any]:
     return jwks
 
 
-def _get_signing_key(jwks: dict[str, Any], kid: str) -> jwt_algorithms.RSAAlgorithm:
-    """Find the signing key matching the given kid."""
+# Modified by cloudsnacks (FORK_PATCHES.md): ES256 next to RS256, for providers that sign
+# with an elliptic-curve key (Kanidm does by default). The algorithm follows from the key the
+# provider published, never from the token's header, so a token cannot choose how it is checked.
+def _get_signing_key(jwks: dict[str, Any], kid: str) -> tuple[Any, str]:
+    """Find the signing key matching the given kid, and the algorithm it signs with."""
     available_kids = [k.get("kid") for k in jwks.get("keys", [])]
     for key_data in jwks.get("keys", []):
         if key_data.get("kid") == kid:
-            return jwt_algorithms.RSAAlgorithm.from_jwk(key_data)
+            if key_data.get("kty") == "EC":
+                if key_data.get("crv") != "P-256":
+                    raise ValueError(f"Key with kid={kid} is on curve {key_data.get('crv')!r}; only P-256 (ES256) is supported")
+                return jwt_algorithms.ECAlgorithm.from_jwk(key_data), "ES256"
+            return jwt_algorithms.RSAAlgorithm.from_jwk(key_data), "RS256"
     raise ValueError(f"Key with kid={kid} not found in JWKS (available: {available_kids})")
 
 
@@ -65,7 +72,7 @@ def validate_token(
         raise jwt.InvalidTokenError("Token header missing 'kid'")
 
     jwks = _get_jwks(jwks_uri)
-    public_key = _get_signing_key(jwks, kid)
+    public_key, algorithm = _get_signing_key(jwks, kid)
 
     options = {}
     if audience is None:
@@ -74,7 +81,7 @@ def validate_token(
     claims = jwt.decode(
         token,
         key=public_key,
-        algorithms=["RS256"],
+        algorithms=[algorithm],
         issuer=issuer,
         audience=audience,
         options=options,

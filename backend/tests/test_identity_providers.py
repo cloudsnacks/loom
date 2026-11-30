@@ -125,6 +125,57 @@ class TestOIDCDiscovery(unittest.TestCase):
 # 2) Generic JWT Validation tests
 # ===================================================================
 
+# Modified by cloudsnacks (FORK_PATCHES.md)
+class TestES256Validation(unittest.TestCase):
+    """A provider that signs with an elliptic-curve key (ES256)."""
+
+    JWKS_URI = "https://idp.example.com/jwks"
+    ISSUER = "https://idp.example.com"
+
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        _jwks_cache.clear()
+        self.ec_key = ec.generate_private_key(ec.SECP256R1())
+        self.rsa_key, rsa_public = _generate_rsa_keypair()
+        ec_jwk = json.loads(jwt_algorithms.ECAlgorithm.to_jwk(self.ec_key.public_key()))
+        self.jwks = {"keys": [{**ec_jwk, "kid": "ec-1"}, {**_public_key_to_jwks(rsa_public, "rsa-1")["keys"][0]}]}
+        self.claims = {"sub": "user-123", "iss": self.ISSUER, "exp": int(time.time()) + 3600}
+
+    def _validate(self, token: str) -> dict:
+        with patch("app.services.jwt_validator._get_jwks", return_value=self.jwks):
+            return validate_token(token, self.JWKS_URI, self.ISSUER)
+
+    def test_an_es256_token_is_accepted(self):
+        token = jwt.encode(self.claims, self.ec_key, algorithm="ES256", headers={"kid": "ec-1"})
+        self.assertEqual(self._validate(token)["sub"], "user-123")
+
+    def test_an_rs256_token_is_still_accepted_beside_it(self):
+        self.assertEqual(self._validate(_make_token(self.rsa_key, self.claims, kid="rsa-1"))["sub"], "user-123")
+
+    def test_the_key_decides_the_algorithm_not_the_token(self):
+        # Signed correctly with the RSA key, but naming the EC key: the header's RS256 is refused.
+        with self.assertRaises(jwt.InvalidAlgorithmError):
+            self._validate(_make_token(self.rsa_key, self.claims, kid="ec-1"))
+        with self.assertRaises(jwt.InvalidAlgorithmError):
+            self._validate(jwt.encode(self.claims, "secret", algorithm="HS256", headers={"kid": "ec-1"}))
+
+    def test_a_token_signed_with_another_ec_key_is_refused(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        other = ec.generate_private_key(ec.SECP256R1())
+        with self.assertRaises(jwt.InvalidSignatureError):
+            self._validate(jwt.encode(self.claims, other, algorithm="ES256", headers={"kid": "ec-1"}))
+
+    def test_another_curve_is_refused(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        key = ec.generate_private_key(ec.SECP384R1())
+        self.jwks = {"keys": [{**json.loads(jwt_algorithms.ECAlgorithm.to_jwk(key.public_key())), "kid": "ec-1"}]}
+        with self.assertRaises(ValueError):
+            self._validate(jwt.encode(self.claims, key, algorithm="ES384", headers={"kid": "ec-1"}))
+
+
 class TestJWTValidation(unittest.TestCase):
     """Tests for app.services.jwt_validator.validate_token."""
 
