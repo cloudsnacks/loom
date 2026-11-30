@@ -32,6 +32,7 @@ validation and then redirect to a disallowed address.
 """
 import ipaddress
 import logging
+import os
 import socket
 import urllib.parse
 
@@ -46,6 +47,18 @@ _MAX_REDIRECTS = 5
 
 class SSRFBlockedError(ValueError):
     """Raised when a URL is blocked by outbound SSRF protections."""
+
+
+# Modified by cloudsnacks (FORK_PATCHES.md): hosts the operator names as identity
+# providers inside the network. A self-hosted install's provider (Keycloak, Kanidm,
+# a test server) is often on a private address, which the strict level refuses.
+# For these hosts only, safe_get/safe_post skip the address check; https and the
+# pinned connection stay. Set by whoever deploys Loom, never from the database.
+INTERNAL_IDP_HOSTS_ENV = "LOOM_INTERNAL_IDP_HOSTS"
+
+
+def _internal_idp_hosts() -> set[str]:
+    return {h.strip().lower() for h in os.getenv(INTERNAL_IDP_HOSTS_ENV, "").split(",") if h.strip()}
 
 
 # "This network" — 0.0.0.0/8. Only 0.0.0.0 itself is `is_unspecified`, so the
@@ -125,7 +138,7 @@ def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
     return ip.is_private or not ip.is_global or _is_always_disallowed_ip(ip)
 
 
-def _resolve_and_validate(hostname: str, *, allow_private: bool = False) -> str:
+def _resolve_and_validate(hostname: str, *, allow_private: bool = False, unchecked: bool = False) -> str:
     """Resolve hostname and return a single validated IP to connect to.
 
     Raises SSRFBlockedError if resolution fails, or if any resolved address
@@ -147,13 +160,15 @@ def _resolve_and_validate(hostname: str, *, allow_private: bool = False) -> str:
     is_disallowed = _is_always_disallowed_ip if allow_private else _is_disallowed_ip
     for ip_str in resolved_ips:
         ip = ipaddress.ip_address(ip_str)
-        if is_disallowed(ip):
+        if not unchecked and is_disallowed(ip):
             raise SSRFBlockedError(f"{hostname!r} resolves to disallowed address {ip_str}")
 
     return next(iter(resolved_ips))
 
 
-def _validate_url(url: str, *, require_https: bool, allow_private: bool) -> tuple[urllib.parse.ParseResult, str]:
+def _validate_url(
+    url: str, *, require_https: bool, allow_private: bool, unchecked_hosts: set[str] = frozenset(),
+) -> tuple[urllib.parse.ParseResult, str]:
     """Validate a URL's scheme and resolved address; return (parsed, pinned_ip)."""
     parsed = urllib.parse.urlparse(url)
     allowed_schemes = ("https",) if require_https else ("http", "https")
@@ -162,7 +177,9 @@ def _validate_url(url: str, *, require_https: bool, allow_private: bool) -> tupl
     if not parsed.hostname:
         raise SSRFBlockedError(f"URL has no hostname: {url!r}")
 
-    validated_ip = _resolve_and_validate(parsed.hostname, allow_private=allow_private)
+    validated_ip = _resolve_and_validate(
+        parsed.hostname, allow_private=allow_private, unchecked=parsed.hostname.lower() in unchecked_hosts,
+    )
     return parsed, validated_ip
 
 
@@ -220,7 +237,9 @@ def _safe_request(
     timeout: float = 10,
 ) -> httpx.Response:
     """Strict, public-only guarded request. Used by safe_get/safe_post."""
-    parsed, validated_ip = _validate_url(url, require_https=True, allow_private=False)
+    parsed, validated_ip = _validate_url(
+        url, require_https=True, allow_private=False, unchecked_hosts=_internal_idp_hosts(),
+    )
     request = _build_pinned_request(method, parsed, validated_ip, data=data, headers=headers)
     with httpx.Client(timeout=timeout) as client:
         return client.send(request)

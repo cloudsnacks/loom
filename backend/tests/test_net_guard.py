@@ -104,6 +104,39 @@ class TestSafeGetPost(unittest.TestCase):
             self.assertEqual(sent_request.method, "POST")
 
 
+class TestInternalIdpHosts(unittest.TestCase):
+    """LOOM_INTERNAL_IDP_HOSTS: the operator's identity provider inside the network."""
+
+    def _get(self, url: str, ip: str) -> MagicMock:
+        with patch("socket.getaddrinfo") as mock_resolve, patch("httpx.Client") as mock_client_cls:
+            mock_resolve.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+            client = mock_client_cls.return_value.__enter__.return_value
+            safe_get(url)
+            return client.send.call_args.args[0]
+
+    def test_a_named_host_may_be_on_a_private_or_loopback_address(self) -> None:
+        with patch.dict("os.environ", {"LOOM_INTERNAL_IDP_HOSTS": "idp.internal, Localhost"}):
+            self.assertEqual(self._get("https://idp.internal/x", "10.0.0.5").url.host, "10.0.0.5")
+            request = self._get("https://localhost:8443/x", "127.0.0.1")
+        self.assertEqual(request.url.host, "127.0.0.1")
+
+    def test_a_named_host_still_needs_https(self) -> None:
+        with patch.dict("os.environ", {"LOOM_INTERNAL_IDP_HOSTS": "idp.internal"}):
+            with self.assertRaises(SSRFBlockedError):
+                safe_get("http://idp.internal/x")
+
+    def test_other_hosts_are_still_refused(self) -> None:
+        with patch.dict("os.environ", {"LOOM_INTERNAL_IDP_HOSTS": "idp.internal"}):
+            with self.assertRaises(SSRFBlockedError):
+                self._get("https://other.internal/x", "10.0.0.5")
+
+    def test_the_permissive_level_ignores_the_list(self) -> None:
+        with patch.dict("os.environ", {"LOOM_INTERNAL_IDP_HOSTS": "localhost"}):
+            with patch("socket.getaddrinfo") as mock_resolve, self.assertRaises(SSRFBlockedError):
+                mock_resolve.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+                guarded_get("https://localhost/x")
+
+
 class TestIsAlwaysDisallowedIp(unittest.TestCase):
     """The permissive guard level: private/VPC addresses are allowed, but
     metadata/loopback/link-local/multicast/reserved/unspecified never are."""
