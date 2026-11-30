@@ -9,6 +9,8 @@ export interface AuthConfig {
   // External IdP fields (present when provider_type != "cognito")
   authorization_endpoint?: string;
   token_endpoint?: string;
+  /** Where the provider ends its own session, when it has such an endpoint. */
+  end_session_endpoint?: string | null;
   client_id?: string;
   scopes?: string;
   issuer_url?: string;
@@ -281,4 +283,29 @@ export async function exchangeOIDCCode(
   }
 
   return response.json() as Promise<OIDCTokenResponse>;
+}
+
+/**
+ * Exchange a refresh token for new tokens at the provider (public clients).
+ *
+ * A provider may rotate the refresh token and may leave out the ID token; the
+ * caller keeps what it had for whatever is missing.
+ */
+export async function refreshOIDCTokens(
+  refreshToken: string,
+  config: AuthConfig,
+): Promise<Partial<OIDCTokenResponse> & { access_token: string }> {
+  const response = await fetch(config.token_endpoint!, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      client_id: config.client_id || "",
+      refresh_token: refreshToken,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`Token refresh failed: ${response.status}`);
+  }
+  return response.json();
 }

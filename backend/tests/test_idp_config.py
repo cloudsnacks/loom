@@ -17,6 +17,7 @@ DISCOVERY = {
     "jwks_uri": f"{ISSUER}/certs",
     "authorization_endpoint": f"{ISSUER}/auth",
     "token_endpoint": f"{ISSUER}/token",
+    "end_session_endpoint": f"{ISSUER}/logout",
     "scopes_supported": ["openid"],
     "issuer": ISSUER,
 }
@@ -55,6 +56,7 @@ class ConfiguredIdPTest(unittest.TestCase):
             ("configured", "generic_oidc", "public", "groups", "active"),
         )
         self.assertEqual(idp.jwks_uri, DISCOVERY["jwks_uri"])
+        self.assertEqual(idp.end_session_endpoint, DISCOVERY["end_session_endpoint"])
         self.assertEqual(idp.get_group_mappings(), {"admins": ["t-admin", "g-admins-super"]})
         active = self.db.query(IdentityProvider).filter(IdentityProvider.status == "active").all()
         self.assertEqual([i.name for i in active], ["configured"])

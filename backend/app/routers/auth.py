@@ -34,7 +34,8 @@ def _navigable_endpoints_are_safe(idp) -> bool:
     """
     from app.services.oidc import OIDCDiscoveryError, require_https_endpoint
 
-    for field in ("authorization_endpoint", "issuer_url"):
+    # Modified by cloudsnacks (FORK_PATCHES.md): end_session_endpoint is navigated to as well.
+    for field in ("authorization_endpoint", "issuer_url", "end_session_endpoint"):
         value = getattr(idp, field, None)
         if not value:
             continue
@@ -72,6 +73,7 @@ def get_auth_config() -> dict:
                     "provider_type": idp.provider_type,
                     "authorization_endpoint": idp.authorization_endpoint,
                     "token_endpoint": idp.token_endpoint,
+                    "end_session_endpoint": idp.end_session_endpoint,  # Modified by cloudsnacks (FORK_PATCHES.md)
                     "client_id": idp.client_id,
                     "scopes": idp.scopes or "",
                     "issuer_url": idp.issuer_url,

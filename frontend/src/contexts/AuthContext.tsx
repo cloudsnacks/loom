@@ -8,11 +8,13 @@ import {
   type ReactNode,
 } from "react";
 import { assertHttpsUrl, navigateToExternal } from "@/lib/navigation";
+import { endSessionUrl, tokensAfterRefresh } from "@/lib/oidcSession";
 import {
   fetchAuthConfig,
   initiateAuth,
   respondToNewPasswordChallenge,
   refreshTokens,
+  refreshOIDCTokens,
   exchangeOIDCCode,
   startOIDCLogin,
   type AuthConfig,
@@ -173,6 +175,18 @@ function issuedBySameHost(token: string, url: string): boolean {
     return new URL(iss).host === new URL(url).host;
   } catch {
     return false;
+  }
+}
+
+// Modified by cloudsnacks (FORK_PATCHES.md): a public client of a generic OIDC provider
+// refreshes its tokens at the provider. Returns null when it cannot (no refresh token, a
+// confidential client, or the provider refused), and the caller then ends the session.
+async function refreshExternalTokens(current: AuthTokens, cfg: AuthConfig): Promise<AuthTokens | null> {
+  if (!current.refreshToken || cfg.client_type === "confidential" || !cfg.token_endpoint) return null;
+  try {
+    return tokensAfterRefresh(current, await refreshOIDCTokens(current.refreshToken, cfg));
+  } catch {
+    return null;
   }
 }
 
@@ -368,10 +382,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const refreshIn = Math.max((exp - Date.now() / 1000 - 60) * 1000, 0);
 
         refreshTimerRef.current = setTimeout(async () => {
+          // Modified by cloudsnacks (FORK_PATCHES.md): the current config, not the one from when
+          // the timer was set (null for a session restored on page load), and a refresh at the
+          // provider before giving up.
+          const config = configRef.current;
           if (!config) return;
-          // Only Cognito supports REFRESH_TOKEN_AUTH via direct API
           if (isExternalOIDC(config)) {
-            // For external IdPs, force re-login when token expires
+            const refreshed = tokensRef.current && await refreshExternalTokens(tokensRef.current, config);
+            if (refreshed) {
+              setTokens(refreshed);
+              setAuthToken(refreshed.accessToken);
+              scheduleRefresh(refreshed.accessToken, refreshed.refreshToken);
+              return;
+            }
             setTokens(null);
             setUser(null);
             setAuthToken(null);
@@ -403,7 +426,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // Cannot decode token
       }
     },
-    [config],
+    [],
   );
 
   // Register 401 interceptor
@@ -422,6 +445,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             return null;
           }
         } catch { /* can't verify — clear to be safe */ }
+        // Modified by cloudsnacks (FORK_PATCHES.md): try a refresh at the provider first.
+        const refreshed = await refreshExternalTokens(currentTokens, currentConfig);
+        if (refreshed) {
+          setTokens(refreshed);
+          setAuthToken(refreshed.accessToken);
+          scheduleRefresh(refreshed.accessToken, refreshed.refreshToken);
+          return refreshed.accessToken;
+        }
         setTokens(null);
         setUser(null);
         setAuthToken(null);
@@ -561,6 +592,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     logout();
     // Mark that next login should force a fresh prompt
     sessionStorage.setItem("oidc_force_prompt", "login");
+    // Modified by cloudsnacks (FORK_PATCHES.md): a provider other than Okta and Entra ID that
+    // names an end_session_endpoint ends its session there. This runs from the login page,
+    // where Loom's own session is usually gone already, so the ID token is a hint only when
+    // there still is one, and it goes only to the host that issued it.
+    const endSession = currentConfig?.end_session_endpoint;
+    if (endSession && isExternalOIDC(currentConfig) && !["okta", "entra_id"].includes(currentConfig!.provider_type!)) {
+      const hint = idToken && issuedBySameHost(idToken, endSession) ? idToken : null;
+      navigateToExternal(
+        endSessionUrl(endSession, currentConfig!.client_id || "", window.location.origin, hint),
+        "sign-out URL",
+      );
+      return;
+    }
     if (currentConfig && isExternalOIDC(currentConfig) && currentConfig.issuer_url && idToken) {
       // Only redirect to IdP logout if we have a valid id_token_hint — otherwise the
       // IdP may reject the request (e.g. after authorization server change).
@@ -595,6 +639,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       if (refreshTimerRef.current) {
         clearTimeout(refreshTimerRef.current);
+        // Modified by cloudsnacks (FORK_PATCHES.md): forget the cleared timer. React's
+        // StrictMode runs this cleanup once after the first mount in development, and a
+        // timer left in the ref stopped the refresh from being scheduled again.
+        refreshTimerRef.current = null;
       }
     };
   }, []);

@@ -94,6 +94,16 @@ class TestOIDCDiscovery(unittest.TestCase):
         self.assertEqual(result["token_endpoint"], self.DISCOVERY_DOC["token_endpoint"])
         self.assertEqual(result["scopes_supported"], ["openid", "profile", "email"])
         self.assertEqual(result["issuer"], "https://idp.example.com")
+        self.assertIsNone(result["end_session_endpoint"])
+
+    # Modified by cloudsnacks (FORK_PATCHES.md)
+    @patch("app.services.oidc.safe_get")
+    def test_fetch_discovery_reads_the_sign_out_endpoint_and_requires_https(self, mock_safe_get):
+        mock_safe_get.return_value = _fake_response({**self.DISCOVERY_DOC, "end_session_endpoint": "https://idp.example.com/logout"})
+        self.assertEqual(fetch_discovery("https://idp.example.com")["end_session_endpoint"], "https://idp.example.com/logout")
+        mock_safe_get.return_value = _fake_response({**self.DISCOVERY_DOC, "end_session_endpoint": "javascript:alert(1)"})
+        with self.assertRaises(OIDCDiscoveryError):
+            fetch_discovery("https://idp.example.com")
 
     @patch("app.services.oidc.safe_get")
     def test_fetch_discovery_unreachable(self, mock_safe_get):
@@ -691,6 +701,7 @@ class TestAuthConfigEndpoint(unittest.TestCase):
         mock_idp.client_id = "my-client"
         mock_idp.scopes = "openid profile"
         mock_idp.issuer_url = "https://login.microsoftonline.com/tenant/v2.0"
+        mock_idp.end_session_endpoint = "https://login.microsoftonline.com/logout"  # Modified by cloudsnacks (FORK_PATCHES.md)
 
         mock_db = MagicMock()
         mock_db.query.return_value.filter.return_value.first.return_value = mock_idp

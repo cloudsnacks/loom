@@ -65,6 +65,7 @@ def _run_discovery(idp: IdentityProvider) -> None:
         idp.jwks_uri = disc["jwks_uri"]
         idp.authorization_endpoint = disc["authorization_endpoint"]
         idp.token_endpoint = disc["token_endpoint"]
+        idp.end_session_endpoint = disc.get("end_session_endpoint")  # Modified by cloudsnacks (FORK_PATCHES.md)
         idp.discovery_scopes = json.dumps(disc.get("scopes_supported", []))
     except OIDCDiscoveryError:
         raise

@@ -69,7 +69,14 @@ def fetch_discovery(issuer_url: str) -> dict[str, Any]:
     for field in required_fields:
         require_https_endpoint(field, doc[field])
 
+    # Modified by cloudsnacks (FORK_PATCHES.md): where the provider ends its own session
+    # (OpenID Connect RP-Initiated Logout). Optional; the SPA navigates to it on sign-out.
+    end_session_endpoint = doc.get("end_session_endpoint") or None
+    if end_session_endpoint:
+        require_https_endpoint("end_session_endpoint", end_session_endpoint)
+
     return {
+        "end_session_endpoint": end_session_endpoint,
         "jwks_uri": doc["jwks_uri"],
         "authorization_endpoint": doc["authorization_endpoint"],
         "token_endpoint": doc["token_endpoint"],

@@ -22,6 +22,7 @@ class IdentityProvider(Base):
     jwks_uri = Column(String, nullable=True)
     authorization_endpoint = Column(String, nullable=True)
     token_endpoint = Column(String, nullable=True)
+    end_session_endpoint = Column(String, nullable=True)  # Modified by cloudsnacks (FORK_PATCHES.md)
     discovery_scopes = Column(Text, nullable=True)  # JSON array of supported scopes from discovery
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())

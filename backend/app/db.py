@@ -136,6 +136,7 @@ def _migrate_add_columns(eng) -> None:
         ("identity_providers", "jwks_uri", "VARCHAR"),
         ("identity_providers", "authorization_endpoint", "VARCHAR"),
         ("identity_providers", "token_endpoint", "VARCHAR"),
+        ("identity_providers", "end_session_endpoint", "VARCHAR"),  # Modified by cloudsnacks (FORK_PATCHES.md)
         ("identity_providers", "discovery_scopes", "TEXT"),
         ("identity_providers", "client_type", "VARCHAR"),
         ("mcp_servers", "supports_elicitation", "VARCHAR"),

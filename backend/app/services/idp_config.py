@@ -95,6 +95,7 @@ def apply_configured_idp(db: Session) -> IdentityProvider | None:
         idp.jwks_uri = discovery["jwks_uri"]
         idp.authorization_endpoint = discovery["authorization_endpoint"]
         idp.token_endpoint = discovery["token_endpoint"]
+        idp.end_session_endpoint = discovery.get("end_session_endpoint")
         idp.discovery_scopes = json.dumps(discovery.get("scopes_supported", []))
 
     for other in db.query(IdentityProvider).filter(IdentityProvider.status == "active", IdentityProvider.name != name):
