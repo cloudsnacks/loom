@@ -188,7 +188,7 @@ function SidebarItem({
 
 function AppContent() {
   const { t } = useTranslation();
-  const { isAuthenticated, isLoading, user, logout, hasScope, browserSessionId } = useAuth();
+  const { isAuthenticated, isLoading, user, logoutIdP, hasScope, browserSessionId } = useAuth();
   const { theme, toggleTheme } = useTheme();
 
   // Determine default persona based on user's scopes
@@ -520,7 +520,8 @@ function AppContent() {
           } else {
             if (user && browserSessionId)
               trackAction(user.username ?? user.sub, browserSessionId, "auth", "logout");
-            logout();
+            // Modified by cloudsnacks (FORK_PATCHES.md): signing out ends the provider's session too.
+            logoutIdP();
           }
         }}
         viewAsUser={viewAsUser ?? null}
@@ -690,7 +691,8 @@ function AppContent() {
               type="button"
               onClick={() => {
                 if (user && browserSessionId) trackAction(user.username ?? user.sub, browserSessionId, "auth", "logout");
-                logout();
+                // Modified by cloudsnacks (FORK_PATCHES.md): signing out ends the provider's session too.
+                logoutIdP();
               }}
               className="text-muted-foreground hover:text-foreground transition-colors"
               title={t("common.signOut")}
