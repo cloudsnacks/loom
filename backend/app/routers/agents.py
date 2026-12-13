@@ -5385,6 +5385,9 @@ async def get_agent_integration(
     user: dict = Depends(require_scopes("agent:read")),
 ):
     agent = get_agent_or_404(agent_id, db, user)
+    # Modified by cloudsnacks (FORK_PATCHES.md): the endpoint, IAM and region below are AgentCore's.
+    if backend_agents.is_backend_agent(agent):
+        raise HTTPException(status_code=404, detail=f"Integration info describes AgentCore; this agent runs on {agent.backend}")
     if agent.status != "READY":
         raise HTTPException(status_code=400, detail="Integration info is only available for agents with status READY")
     return _build_integration_info(agent, db)
