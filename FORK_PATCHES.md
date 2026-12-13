@@ -56,6 +56,7 @@ sync. We merge, never rebase.
 | `backend/app/services/registry.py` | `get_registry_client` and `configure_registry` return the database registry when `LOOM_REGISTRY=database` | Yes, with `services/registry_db.py` |
 | `backend/app/routers/registry.py` | A router dependency that notes who is making the request, for the database registry's audit trail | Yes, with `services/registry_db.py` |
 | `backend/app/models/__init__.py` | Imports the registry record models, so their tables are created | Yes, with `services/registry_db.py` |
+| `backend/requirements.txt` | Adds `psycopg[binary]` next to `psycopg2-binary`. SQLAlchemy 2.1 maps a bare `postgresql://` URL to psycopg 3, so without it the backend exits at import unless the URL names `+psycopg2` | Yes, on its own |
 
 ## New files
 
@@ -78,6 +79,7 @@ sync. We merge, never rebase.
 | `backend/app/services/registry_db.py`, `backend/app/models/registry_record.py` | The registry in Loom's own database, for an installation without AWS Agent Registry (`LOOM_REGISTRY=database`): `DatabaseRegistryClient` answers `RegistryClient`'s calls with the same dictionaries and botocore errors, keeps the lifecycle (draft, submit, approve or reject, deprecate) and writes every change to `registry_record_events` with who made it |
 | `backend/app/routers/registry_events.py` | `GET /api/registry/events`: that audit trail |
 | `backend/tests/test_registry_db.py` | Tests for the above, including the registry routes over the database registry |
+| `backend/tests/test_postgres_driver.py` | A bare, a `+psycopg` and a `+psycopg2` URL each find their driver |
 | `frontend/src/components/RegistryHistory.tsx`, `frontend/src/lib/registryEvents.ts`, `frontend/src/api/registryEvents.ts` | The registry's audit trail as a table: when, which record, what, by whom and why. Renders nothing when there are no events, as with AWS Agent Registry |
 | `frontend/tests/registryEvents.test.ts` | Tests for `lib/registryEvents.ts` |
 | `backend/app/services/userinfo.py` | Reads the provider's `userinfo_endpoint` (https, from discovery) with the caller's access token, accepts the answer only for the token's own `sub`, and keeps it until the token expires. Any failure gives no claims: no groups, and the user name falls back to `sub` |
