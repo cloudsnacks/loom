@@ -8,6 +8,10 @@ the settings UI lasts until the next start.
 
 Only a public client (authorization code with PKCE) can be configured here;
 a client secret is stored through the settings UI.
+
+``LOOM_OIDC_END_SESSION_ENDPOINT`` names where signing out sends the browser when
+the provider's discovery document names no ``end_session_endpoint`` (Kanidm's is
+``https://<host>/ui/logout``). It wins over discovery when both are there.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ import os
 from sqlalchemy.orm import Session
 
 from app.models.identity_provider import IdentityProvider
-from app.services.oidc import OIDCDiscoveryError, fetch_discovery
+from app.services.oidc import OIDCDiscoveryError, fetch_discovery, require_https_endpoint
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +35,7 @@ SCOPES_ENV = "LOOM_OIDC_SCOPES"
 AUDIENCE_ENV = "LOOM_OIDC_AUDIENCE"
 GROUP_CLAIM_ENV = "LOOM_OIDC_GROUP_CLAIM"
 GROUP_MAPPINGS_ENV = "LOOM_OIDC_GROUP_MAPPINGS"
+END_SESSION_ENV = "LOOM_OIDC_END_SESSION_ENDPOINT"
 
 DEFAULT_NAME = "configured"
 
@@ -68,6 +73,12 @@ def apply_configured_idp(db: Session) -> IdentityProvider | None:
     if not issuer or not client_id:
         raise IdPConfigError(f"{ISSUER_ENV} and {CLIENT_ID_ENV} must be set together")
     mappings = _group_mappings()
+    end_session = os.getenv(END_SESSION_ENV, "").strip() or None
+    if end_session:
+        try:
+            require_https_endpoint(END_SESSION_ENV, end_session)
+        except OIDCDiscoveryError as e:
+            raise IdPConfigError(str(e)) from e
 
     name = os.getenv(NAME_ENV, "").strip() or DEFAULT_NAME
     idp = db.query(IdentityProvider).filter(IdentityProvider.name == name).first()
@@ -97,6 +108,9 @@ def apply_configured_idp(db: Session) -> IdentityProvider | None:
         idp.token_endpoint = discovery["token_endpoint"]
         idp.end_session_endpoint = discovery.get("end_session_endpoint")
         idp.discovery_scopes = json.dumps(discovery.get("scopes_supported", []))
+
+    if end_session:
+        idp.end_session_endpoint = end_session
 
     for other in db.query(IdentityProvider).filter(IdentityProvider.status == "active", IdentityProvider.name != name):
         other.status = "inactive"

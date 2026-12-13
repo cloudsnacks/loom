@@ -67,6 +67,16 @@ class ConfiguredIdPTest(unittest.TestCase):
         self.assertEqual((idp.client_id, idp.group_claim_path), ("other", "roles"))
         self.assertEqual(self.db.query(IdentityProvider).count(), 1)
 
+    def test_a_configured_end_session_endpoint_is_used(self) -> None:
+        discovery = {k: v for k, v in DISCOVERY.items() if k != "end_session_endpoint"}
+        self.assertIsNone(self._apply(ENV, discovery).end_session_endpoint)
+        idp = self._apply({**ENV, "LOOM_OIDC_END_SESSION_ENDPOINT": "https://id.example.com/ui/logout"}, discovery)
+        self.assertEqual(idp.end_session_endpoint, "https://id.example.com/ui/logout")
+
+    def test_an_end_session_endpoint_that_is_not_https_is_refused(self) -> None:
+        with self.assertRaises(IdPConfigError):
+            self._apply({**ENV, "LOOM_OIDC_END_SESSION_ENDPOINT": "javascript:alert(1)"})
+
     def test_half_or_malformed_configuration_is_refused(self) -> None:
         with self.assertRaises(IdPConfigError):
             self._apply({"LOOM_OIDC_ISSUER_URL": ISSUER})
