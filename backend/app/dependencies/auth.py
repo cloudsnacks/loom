@@ -8,6 +8,7 @@ from fastapi import Depends, HTTPException, Request, Security, WebSocket
 from fastapi.security import OAuth2AuthorizationCodeBearer, SecurityScopes
 
 from app.services.jwt_validator import validate_cognito_token, validate_token
+from app.services.userinfo_groups import groups_from_userinfo
 
 logger = logging.getLogger(__name__)
 
@@ -398,7 +399,7 @@ def authenticate_bearer_token(token: str, connection: "Request | WebSocket") -> 
                 issuer=issuer,
                 audience=active_idp.get("audience") or active_idp.get("client_id"),
             )
-            return _build_user_from_external_claims(claims, active_idp)
+            return _build_user_from_external_claims(claims, active_idp, token)
         except Exception as e:
             logger.warning("External IdP validation failed (jwks_uri=%s, issuer=%s, audience=%s): %s",
                            active_idp["jwks_uri"], issuer,
@@ -425,8 +426,12 @@ def authenticate_bearer_token(token: str, connection: "Request | WebSocket") -> 
     )
 
 
-def _build_user_from_external_claims(claims: dict[str, Any], idp: dict) -> UserInfo:
-    """Build a UserInfo from external IdP JWT claims using the IdP's group mapping."""
+def _build_user_from_external_claims(claims: dict[str, Any], idp: dict, token: str | None = None) -> UserInfo:
+    """Build a UserInfo from external IdP JWT claims using the IdP's group mapping.
+
+    When the access token lacks the group claim and the token is given, the groups come from
+    the provider's userinfo endpoint (app/services/userinfo_groups.py).
+    """
     sub = claims.get("sub", "")
     username = (
         claims.get("preferred_username")
@@ -437,7 +442,12 @@ def _build_user_from_external_claims(claims: dict[str, Any], idp: dict) -> UserI
 
     # Extract groups using the configured claim path
     group_claim = idp.get("group_claim_path", "groups")
-    external_groups = claims.get(group_claim, [])
+    # Modified by cloudsnacks (FORK_PATCHES.md): a provider whose access tokens lack the group
+    # claim (Kanidm) has it read from its userinfo endpoint.
+    if group_claim not in claims and token:
+        external_groups = groups_from_userinfo(token, claims, idp["issuer_url"], group_claim)
+    else:
+        external_groups = claims.get(group_claim, [])
     if isinstance(external_groups, str):
         external_groups = [external_groups]
 
