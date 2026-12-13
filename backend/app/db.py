@@ -300,4 +300,9 @@ def init_db() -> None:
     _migrate_add_columns(engine)
     _backfill_session_users(engine)
     _seed_default_tags(engine)
-    _seed_demo_tag_profiles(engine)
+    # Modified by cloudsnacks (FORK_PATCHES.md): an installation's own tag profiles replace the demo ones.
+    from app.services.tag_profiles_config import apply_configured_tag_profiles
+
+    with sessionmaker(bind=engine)() as session:
+        if not apply_configured_tag_profiles(session):
+            _seed_demo_tag_profiles(engine)
