@@ -8,7 +8,7 @@ from fastapi import Depends, HTTPException, Request, Security, WebSocket
 from fastapi.security import OAuth2AuthorizationCodeBearer, SecurityScopes
 
 from app.services.jwt_validator import validate_cognito_token, validate_token
-from app.services.userinfo_groups import groups_from_userinfo
+from app.services.userinfo import read_userinfo
 
 logger = logging.getLogger(__name__)
 
@@ -429,25 +429,24 @@ def authenticate_bearer_token(token: str, connection: "Request | WebSocket") -> 
 def _build_user_from_external_claims(claims: dict[str, Any], idp: dict, token: str | None = None) -> UserInfo:
     """Build a UserInfo from external IdP JWT claims using the IdP's group mapping.
 
-    When the access token lacks the group claim and the token is given, the groups come from
-    the provider's userinfo endpoint (app/services/userinfo_groups.py).
+    When the access token lacks the group claim or a user name and the token is given, those
+    come from the provider's userinfo endpoint (app/services/userinfo.py).
     """
     sub = claims.get("sub", "")
-    username = (
-        claims.get("preferred_username")
-        or claims.get("email")
-        or claims.get("name")
-        or sub
-    )
-
-    # Extract groups using the configured claim path
     group_claim = idp.get("group_claim_path", "groups")
+    name_claims = ("preferred_username", "email", "name")
+
     # Modified by cloudsnacks (FORK_PATCHES.md): a provider whose access tokens lack the group
-    # claim (Kanidm) has it read from its userinfo endpoint.
-    if group_claim not in claims and token:
-        external_groups = groups_from_userinfo(token, claims, idp["issuer_url"], group_claim)
-    else:
-        external_groups = claims.get(group_claim, [])
+    # claim or the user's name (Kanidm) has them read from its userinfo endpoint.
+    info: dict[str, Any] = {}
+    if token and (group_claim not in claims or not any(claims.get(c) for c in name_claims)):
+        info = read_userinfo(token, claims, idp["issuer_url"])
+
+    username = next(
+        (v for v in (claims.get(c) or info.get(c) for c in name_claims) if v),
+        sub,
+    )
+    external_groups = claims[group_claim] if group_claim in claims else info.get(group_claim, [])
     if isinstance(external_groups, str):
         external_groups = [external_groups]
 

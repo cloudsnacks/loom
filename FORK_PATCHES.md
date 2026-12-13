@@ -52,7 +52,7 @@ sync. We merge, never rebase.
 | `backend/app/services/jwt_validator.py` | Accepts ES256 next to RS256. The algorithm follows from the published key's type (`EC` on P-256, otherwise RSA), not from the token's header. Kanidm signs with ES256 by default | Yes, on its own |
 | `backend/tests/test_litellm_ssrf.py` | One assertion expects the port in `Host` | Yes, with `services/net_guard.py` |
 | `backend/tests/test_net_guard.py` | Tests for the above (`TestInternalIdpHosts`) | Yes, with `services/net_guard.py` |
-| `backend/app/dependencies/auth.py` | When the access token of an external provider lacks the group claim, the groups come from its userinfo endpoint (`services/userinfo_groups.py`). Kanidm puts groups in the ID token and userinfo only; a provider whose access tokens carry the claim, Cognito included, is unchanged | Yes, with `services/userinfo_groups.py` |
+| `backend/app/dependencies/auth.py` | When the access token of an external provider lacks the group claim or a user name (`preferred_username`, `email`, `name`), they come from its userinfo endpoint (`services/userinfo.py`). Kanidm puts both in the ID token and userinfo only; a provider whose access tokens carry them, Cognito included, is unchanged | Yes, with `services/userinfo.py` |
 | `backend/app/services/registry.py` | `get_registry_client` and `configure_registry` return the database registry when `LOOM_REGISTRY=database` | Yes, with `services/registry_db.py` |
 | `backend/app/routers/registry.py` | A router dependency that notes who is making the request, for the database registry's audit trail | Yes, with `services/registry_db.py` |
 | `backend/app/models/__init__.py` | Imports the registry record models, so their tables are created | Yes, with `services/registry_db.py` |
@@ -80,5 +80,5 @@ sync. We merge, never rebase.
 | `backend/tests/test_registry_db.py` | Tests for the above, including the registry routes over the database registry |
 | `frontend/src/components/RegistryHistory.tsx`, `frontend/src/lib/registryEvents.ts`, `frontend/src/api/registryEvents.ts` | The registry's audit trail as a table: when, which record, what, by whom and why. Renders nothing when there are no events, as with AWS Agent Registry |
 | `frontend/tests/registryEvents.test.ts` | Tests for `lib/registryEvents.ts` |
-| `backend/app/services/userinfo_groups.py` | Reads the group claim from the provider's `userinfo_endpoint` (https, from discovery) with the caller's access token, accepts it only for the token's own `sub`, and keeps it until the token expires. Any failure gives no groups |
-| `backend/tests/test_userinfo_groups.py` | Tests for the above |
+| `backend/app/services/userinfo.py` | Reads the provider's `userinfo_endpoint` (https, from discovery) with the caller's access token, accepts the answer only for the token's own `sub`, and keeps it until the token expires. Any failure gives no claims: no groups, and the user name falls back to `sub` |
+| `backend/tests/test_userinfo.py` | Tests for the above |
