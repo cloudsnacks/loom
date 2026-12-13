@@ -591,7 +591,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const idToken = tokens?.idToken;
     logout();
     // Mark that next login should force a fresh prompt
-    sessionStorage.setItem("oidc_force_prompt", "login");
+    // Modified by cloudsnacks (FORK_PATCHES.md): in localStorage, so a new tab asks too.
+    localStorage.setItem("oidc_force_prompt", "login");
     // Modified by cloudsnacks (FORK_PATCHES.md): a provider other than Okta and Entra ID that
     // names an end_session_endpoint ends its session there. From the login page Loom's own
     // session is usually gone already, so the ID token is a hint only when there still is

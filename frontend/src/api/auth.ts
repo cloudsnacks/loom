@@ -212,10 +212,11 @@ export async function startOIDCLogin(config: AuthConfig): Promise<void> {
   });
 
   // Force fresh login prompt when switching users or after IdP change
-  const forcePrompt = sessionStorage.getItem("oidc_force_prompt");
+  // Modified by cloudsnacks (FORK_PATCHES.md): the flag is in localStorage, so it survives a new tab.
+  const forcePrompt = localStorage.getItem("oidc_force_prompt");
   if (forcePrompt) {
     params.set("prompt", forcePrompt);
-    sessionStorage.removeItem("oidc_force_prompt");
+    localStorage.removeItem("oidc_force_prompt");
   }
 
   sessionStorage.setItem("oidc_state", params.get("state")!);
