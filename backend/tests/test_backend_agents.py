@@ -212,6 +212,14 @@ class TestBackendAgents(unittest.TestCase):
         body = self.client.get(f"/api/agents/{agent_id}/status").json()
         self.assertEqual(body["status"], "FAILED")  # unchanged when the backend cannot be read
 
+    def test_integration_info_is_refused_for_an_agent_on_another_backend(self) -> None:
+        agent_id = self._create().json()["id"]
+        self.backend.state = DeploymentState.READY
+        self.client.get(f"/api/agents/{agent_id}/status")
+        response = self.client.get(f"/api/agents/{agent_id}/integration")
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("runs on fake", response.json()["detail"])
+
     def test_a_ready_agent_gets_a_draft_registry_record_and_loses_it_when_deleted(self) -> None:
         from app.services.registry_db import DatabaseRegistryClient
 

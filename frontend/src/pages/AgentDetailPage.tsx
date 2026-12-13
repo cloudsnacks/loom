@@ -77,6 +77,7 @@ export function AgentDetailPage({
   const [agentBackend, setAgentBackend] = useState<AgentBackendInfo | null>(null);
   useEffect(() => { getAgentBackend(agent.id).then(setAgentBackend).catch(() => setAgentBackend(null)); }, [agent.id]);
   const evaluationsUnavailable = unavailableReason(agentBackend, "evaluations");
+  const onAgentCore = agent.source !== "backend";
   const [evalOverviewLoading, setEvalOverviewLoading] = useState(true);
   const [editingDescription, setEditingDescription] = useState(false);
   const [descriptionDraft, setDescriptionDraft] = useState("");
@@ -277,7 +278,8 @@ export function AgentDetailPage({
           <ModelsCard agent={agent} onPatchAgent={onPatchAgent} />
           {isDeployed && <GuardrailCard agent={agent} onUpdated={() => onRefreshAgents?.()} />}
           {isDeployed && agent.guardrail && <GuardrailInterventionsCard agentId={agent.id} onOpenSession={onSelectSession} />}
-          {agent.status === "READY" && (agent.deployment_status === "deployed" || isDeployed) && (
+          {/* Modified by cloudsnacks (FORK_PATCHES.md): AgentCore's endpoint and IAM, not another backend's. */}
+          {onAgentCore && agent.status === "READY" && (agent.deployment_status === "deployed" || isDeployed) && (
             <ExternalIntegrationSection agentId={agent.id} />
           )}
         </div>
@@ -295,14 +297,24 @@ export function AgentDetailPage({
               </div>
               <div className="h-px bg-border" />
               <div className="flex flex-col gap-2.5">
-                <div className="flex items-center justify-between gap-2.5">
-                  <span className="font-mono text-[9.5px] tracking-wide text-muted-foreground uppercase">Region</span>
-                  <span className="font-mono text-xs">{agent.region}</span>
-                </div>
-                <div className="flex items-center justify-between gap-2.5">
-                  <span className="font-mono text-[9.5px] tracking-wide text-muted-foreground uppercase">Account</span>
-                  <span className="font-mono text-xs">{agent.account_id}</span>
-                </div>
+                {/* Modified by cloudsnacks (FORK_PATCHES.md): another backend has no region or account. */}
+                {onAgentCore ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2.5">
+                      <span className="font-mono text-[9.5px] tracking-wide text-muted-foreground uppercase">Region</span>
+                      <span className="font-mono text-xs">{agent.region}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2.5">
+                      <span className="font-mono text-[9.5px] tracking-wide text-muted-foreground uppercase">Account</span>
+                      <span className="font-mono text-xs">{agent.account_id}</span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex items-center justify-between gap-2.5">
+                    <span className="font-mono text-[9.5px] tracking-wide text-muted-foreground uppercase">Backend</span>
+                    <span className="font-mono text-xs">{agentBackend?.display_name}</span>
+                  </div>
+                )}
                 {agent.memory_names && agent.memory_names.length > 0 && (
                   <div className="flex items-center justify-between gap-2.5">
                     <span className="font-mono text-[9.5px] tracking-wide text-muted-foreground uppercase">Memory</span>
