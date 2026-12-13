@@ -30,7 +30,7 @@ sync. We merge, never rebase.
 |---|---|---|
 | `NOTICE` | Adds the cloudsnacks line for this fork | n/a |
 | `backend/app/models/agent.py` | `backend` and `backend_ref` columns: which backend an agent runs on, and its reference there | Yes, with `app/backends/` |
-| `backend/app/db.py` | The two columns in `_migrate_add_columns`, so existing databases get them (`backend` defaults to `agentcore`) | Yes, with `app/backends/` |
+| `backend/app/db.py` | The two columns in `_migrate_add_columns`, so existing databases get them (`backend` defaults to `agentcore`). `init_db` writes the tag profiles named in `LOOM_TAG_PROFILES` (`services/tag_profiles_config.py`) and seeds the demo profiles only when none are named | Yes, with `app/backends/` |
 | `backend/app/main.py` | Registers `routers/backends.py` (`GET /api/backends`, `GET /api/agents/{id}/backend`), includes router plugins from the `loom.routers` entry point group after Loom's own routers, and applies the identity provider named in the environment at startup (`services/idp_config.py`), and registers `routers/registry_events.py` | Yes, with `app/backends/`, `app/plugins.py`, `services/idp_config.py` and `services/registry_db.py` |
 | `frontend/src/App.tsx` | Renders what extensions register: their navigation items at the end of each sidebar section, the selected item's page, and the logo and name from branding. The Agents navigation item returns to the agent list from an agent's page. Both sign-out buttons call `logoutIdP`, so signing out ends the provider's session too (for Okta and Entra ID as well) | Yes, with `src/extensions/` |
 | `frontend/src/pages/AgentListPage.tsx` | When another backend is registered, the new-agent chooser offers it and opens `BackendAgentForm`. "Add Agent" opens with the installation's default backend (`LOOM_DEFAULT_BACKEND`): its form when that is not AgentCore, with the others offered beside it | Yes, with `app/backends/` |
@@ -80,6 +80,8 @@ sync. We merge, never rebase.
 | `backend/app/routers/registry_events.py` | `GET /api/registry/events`: that audit trail |
 | `backend/tests/test_registry_db.py` | Tests for the above, including the registry routes over the database registry |
 | `backend/tests/test_postgres_driver.py` | A bare, a `+psycopg` and a `+psycopg2` URL each find their driver |
+| `backend/app/services/tag_profiles_config.py` | Tag profiles from `LOOM_TAG_PROFILES` (JSON: profile name to tags), written at every start; each must have a value for every required tag. When set, the demo profiles `demo-user-1` to `demo-user-9` are not seeded and are removed |
+| `backend/tests/test_tag_profiles_config.py` | Tests for the above |
 | `frontend/src/components/RegistryHistory.tsx`, `frontend/src/lib/registryEvents.ts`, `frontend/src/api/registryEvents.ts` | The registry's audit trail as a table: when, which record, what, by whom and why. Renders nothing when there are no events, as with AWS Agent Registry |
 | `frontend/tests/registryEvents.test.ts` | Tests for `lib/registryEvents.ts` |
 | `backend/app/services/userinfo.py` | Reads the provider's `userinfo_endpoint` (https, from discovery) with the caller's access token, accepts the answer only for the token's own `sub`, and keeps it until the token expires. Any failure gives no claims: no groups, and the user name falls back to `sub` |
