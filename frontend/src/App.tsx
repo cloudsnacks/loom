@@ -43,8 +43,16 @@ import { ChatPage } from "./pages/ChatPage";
 import { OAuthLinkCallbackPage } from "./pages/OAuthLinkCallbackPage";
 import { recordPageView, sendBeaconPageView, trackAction } from "./api/audit";
 // Modified by cloudsnacks (FORK_PATCHES.md): the shell renders what extensions
-// register (navigation items, their pages, branding).
-import { getBranding, getNavItems, getPage, type ExtensionPageKey, type NavSection } from "@/extensions/registry";
+// register (navigation items, their pages, the page the app opens on, branding).
+import {
+  getBranding,
+  getHomePage,
+  getNavItem,
+  getVisibleNavItems,
+  type ExtensionPageKey,
+  type NavSection,
+  type RegisteredNavItem,
+} from "@/extensions/registry";
 
 // Consolidated navigation (issue #20): MCP Servers and A2A Agents merged into
 // one "Integrations" persona with a tab per resource type; Tagging moved
@@ -192,7 +200,10 @@ function AppContent() {
   const { theme, toggleTheme } = useTheme();
 
   // Determine default persona based on user's scopes
-  const getDefaultPersona = useCallback((): Persona => {
+  const getDefaultPersona = useCallback((): Persona | ExtensionPageKey => {
+    // Modified by cloudsnacks (FORK_PATCHES.md): an extension can name the page the app opens on.
+    const home = getHomePage((s) => hasScope(s as Scope));
+    if (home) return home;
     if (hasScope("catalog:read")) return "catalog";
     if (hasScope("security:read") || hasScope("security:write")) return "security";
     if (hasScope("memory:read") || hasScope("memory:write")) return "memory";
@@ -531,10 +542,11 @@ function AppContent() {
   }
 
   const branding = getBranding();
-  const ExtensionPage = getPage(activePersona);
-  const extensionNavItems = (section: NavSection) =>
-    getNavItems(section)
-      .filter((item) => !item.scopes || item.scopes.some((s) => effectiveHasScope(s as Scope)))
+  const extensionItem = getNavItem(activePersona);
+  const ExtensionPage = extensionItem?.page;
+  const extensionNavItems = (section: NavSection, shown: (item: RegisteredNavItem) => boolean = () => true) =>
+    getVisibleNavItems((s) => effectiveHasScope(s as Scope), section)
+      .filter(shown)
       .map((item) => (
         <SidebarItem
           key={item.key}
@@ -558,6 +570,7 @@ function AppContent() {
         </div>
         <nav className="flex-1 p-2 space-y-3">
           <SidebarSection label={t("nav.sections.home")}>
+            {extensionNavItems("home", (item) => !!item.home)}
             {effectiveHasScope("catalog:read") && (
               <SidebarItem
                 icon={BookOpen}
@@ -566,7 +579,7 @@ function AppContent() {
                 onClick={() => setActivePersona("catalog")}
               />
             )}
-            {extensionNavItems("home")}
+            {extensionNavItems("home", (item) => !item.home)}
           </SidebarSection>
           <SidebarSection label={t("nav.sections.build")}>
             {(effectiveHasScope("agent:read") || effectiveHasScope("agent:write")) && (
@@ -729,7 +742,7 @@ function AppContent() {
           </header>
         )}
 
-        <main className="max-w-7xl px-8 py-6 flex-1 w-full">
+        <main className={extensionItem?.fill ? "flex-1 min-h-0 w-full" : "max-w-7xl px-8 py-6 flex-1 w-full"}>
           {ExtensionPage && <ExtensionPage />}
           {activePersona === "catalog" && (
             <CatalogPage
