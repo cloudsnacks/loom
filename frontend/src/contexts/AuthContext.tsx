@@ -23,6 +23,7 @@ import {
 } from "@/api/auth";
 import { setAuthToken, setOnUnauthorized } from "@/api/client";
 import { recordLogin } from "@/api/audit";
+import { notifySignOut } from "@/extensions/registry";
 
 interface CognitoUser {
   sub: string;
@@ -567,6 +568,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const logout = useCallback(() => {
+    // Modified by cloudsnacks (FORK_PATCHES.md): extensions end what they keep for the user.
+    notifySignOut();
     setTokens(null);
     setUser(null);
     setAuthToken(null);
