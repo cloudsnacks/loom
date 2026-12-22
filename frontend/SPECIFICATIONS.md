@@ -87,6 +87,7 @@ frontend/
 │   │   ├── EvaluationRail.tsx # Evaluations tab shell: test cases section + live-traffic section
 │   │   ├── EvaluationTestCases.tsx # Test case authoring, run/rescore, per-evaluator scores with judge explanations, run history
 │   │   ├── LiveTrafficScores.tsx # Read-only AgentCore evaluation sources and their evaluated sessions
+│   │   ├── Sidebar.tsx        # The sidebar's frame: collapsible beside the page, a dialog over it on a narrow screen
 │   │   └── ConfirmDialog.tsx  # Shared confirmation dialog (wraps ui/alert-dialog) for destructive actions
 │   ├── pages/
 │   │   ├── AgentListPage.tsx   # Agents persona: registration form + agent grid
@@ -109,6 +110,7 @@ frontend/
 │   │   ├── format.ts           # Timezone-aware timestamp + metric formatters
 │   │   ├── models.ts           # groupModels() utility — groups ModelOption[] by vendor, sorted alphabetically
 │   │   ├── guardrails.ts       # Pure guardrail helpers: support matrix, validation, request/manifest (de)serialization, event labels
+│   │   ├── sidebar.ts          # Whether the sidebar is open, at either width, and the remembered choice
 │   │   ├── status.ts           # Status badge variant mapping
 │   │   └── errors.ts           # Friendly invoke error message mapping
 │   ├── App.tsx                 # Auth gate + persona-based navigation + sidebar
@@ -177,6 +179,8 @@ The sidebar also contains:
 - User indicator with username display and logout button (when authenticated)
 - Live clock display
 - Version badge
+
+**Collapsing:** `components/Sidebar.tsx` holds the sidebar. From Tailwind's `md` breakpoint on it stands beside the page and a button collapses it; the choice is kept in `localStorage` (`loom:sidebarCollapsed`). Below `md` it is a dialog over the page, closed at first, which closes on choosing an item in its `<nav>`, on a tap outside and on Escape. While closed it leaves a strip with the menu button: along the top below `md`, down the side from `md` on. The state is in `lib/sidebar.ts`.
 
 ### Admin View Switching
 Admin users see an Eye icon dropdown in the sidebar that lets them simulate specific users (admin, demo-admin-1, demo-admin-2, security-admin, integration-admin, demo-user-1, demo-user-2). Each user maps to their Cognito groups, and `effectiveHasScope` resolves scopes from those groups. This lets admins see what each user's experience looks like — including group-restricted resource visibility — without losing admin access. The dropdown resets when the page is refreshed.

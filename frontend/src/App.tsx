@@ -44,6 +44,8 @@ import { OAuthLinkCallbackPage } from "./pages/OAuthLinkCallbackPage";
 import { recordPageView, sendBeaconPageView, trackAction } from "./api/audit";
 // Modified by cloudsnacks (FORK_PATCHES.md): the shell renders what extensions
 // register (navigation items, their pages, the page the app opens on, branding).
+// The sidebar can be collapsed, and opens over the page on a narrow screen.
+import { Sidebar } from "@/components/Sidebar";
 import {
   getBranding,
   getHomePage,
@@ -558,16 +560,16 @@ function AppContent() {
       ));
 
   return (
-    <div className="h-screen bg-background flex overflow-hidden">
-      {/* Sidebar */}
-      <aside className="w-56 border-r bg-card flex flex-col shrink-0 h-screen overflow-y-auto">
-        <div className="p-4 border-b">
+    <div className="h-dvh bg-background flex flex-col md:flex-row overflow-hidden">
+      <Sidebar
+        logo={
           <img
             src={isLightTheme(theme) ? branding.logoLight : branding.logoDark}
             alt={branding.name}
             className="h-15"
           />
-        </div>
+        }
+      >
         <nav className="flex-1 p-2 space-y-3">
           <SidebarSection label={t("nav.sections.home")}>
             {extensionNavItems("home", (item) => !!item.home)}
@@ -714,7 +716,7 @@ function AppContent() {
             </button>
           </div>
         </div>
-      </aside>
+      </Sidebar>
 
       {/* Main content */}
       <div className="flex-1 flex flex-col overflow-y-auto">

@@ -8,6 +8,9 @@
     "dark": "ダーク"
   },
   "nav": {
+    "sidebar": "サイドバー",
+    "openSidebar": "サイドバーを開く",
+    "closeSidebar": "サイドバーを閉じる",
     "sections": {
       "home": "ホーム",
       "build": "ビルド",
