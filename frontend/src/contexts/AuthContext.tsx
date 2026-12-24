@@ -9,6 +9,7 @@ import {
 } from "react";
 import { assertHttpsUrl, navigateToExternal } from "@/lib/navigation";
 import { endSessionUrl, tokensAfterRefresh } from "@/lib/oidcSession";
+import { AUTO_SIGN_IN_KEY, sameOriginPath, shouldAutoSignIn } from "@/lib/oidcAutoSignIn";
 import {
   fetchAuthConfig,
   initiateAuth,
@@ -16,6 +17,7 @@ import {
   refreshTokens,
   refreshOIDCTokens,
   exchangeOIDCCode,
+  forgetPendingOIDCLogin,
   startOIDCLogin,
   type AuthConfig,
   type AuthTokens,
@@ -248,6 +250,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   tokensRef.current = tokens;
   const configRef = useRef<AuthConfig | null>(null);
   configRef.current = config;
+  // Modified by cloudsnacks (FORK_PATCHES.md): true while this tab is on its way to the provider
+  // without a press, so the login page is not shown in between.
+  const autoSignInRef = useRef(false);
 
   // Process OIDC callback code
   const handleOIDCCallback = useCallback(async (code: string, state: string | null, cfg: AuthConfig) => {
@@ -260,6 +265,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       };
       setTokens(newTokens);
       setAuthToken(newTokens.accessToken);
+      // Modified by cloudsnacks (FORK_PATCHES.md): the tab may try again by itself next time.
+      sessionStorage.removeItem(AUTO_SIGN_IN_KEY);
 
       // Decode id_token for user info
       try {
@@ -304,7 +311,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       // Clean up URL — if we're on /oauth/callback, navigate to the saved return path
       if (window.location.pathname === "/oauth/callback") {
-        const returnPath = sessionStorage.getItem("loom_link_return_url") || "/";
+        // Modified by cloudsnacks (FORK_PATCHES.md): only a path on this site.
+        const returnPath = sameOriginPath(sessionStorage.getItem("loom_link_return_url"), window.location.origin) || "/";
         window.location.replace(returnPath);
         return;
       }
@@ -346,6 +354,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return;
         }
 
+        // Modified by cloudsnacks (FORK_PATCHES.md): the provider's answer to a sign-in this tab
+        // started that did not succeed (`login_required` after an automatic attempt, say): forget
+        // the pending sign-in and show the login page where the person was. Kanidm leaves `state`
+        // out of this redirect, so only the pending sign-in itself is checked.
+        if (isExternalOIDC(cfg) && params.has("error") && window.location.pathname !== "/oauth/link-callback"
+            && sessionStorage.getItem("oidc_state")) {
+          forgetPendingOIDCLogin();
+          console.warn(`Sign-in at the provider did not complete: ${params.get("error")}`);
+          window.history.replaceState({}, "",
+            sameOriginPath(sessionStorage.getItem("loom_link_return_url"), window.location.origin) || "/");
+        }
+
+        // Modified by cloudsnacks (FORK_PATCHES.md): a tab without a session goes to the provider
+        // by itself, once, with `prompt=none`: while the provider still has the person's session
+        // it sends them straight back signed in. Not after a sign-out, when the provider must ask.
+        if (isExternalOIDC(cfg) && shouldAutoSignIn({
+          signedIn: tokensRef.current !== null,
+          attempted: sessionStorage.getItem(AUTO_SIGN_IN_KEY) !== null,
+          signedOut: localStorage.getItem("oidc_force_prompt") !== null,
+          pathname: window.location.pathname,
+          search: window.location.search,
+        })) {
+          autoSignInRef.current = true;
+          sessionStorage.setItem(AUTO_SIGN_IN_KEY, "1");
+          startOIDCLogin(cfg, { prompt: "none" }).catch((e: unknown) => {
+            console.error("Automatic sign-in failed:", e);
+            autoSignInRef.current = false;
+            setIsLoading(false);
+          });
+          return;
+        }
+
         // If no Cognito pool and no external IdP, skip auth
         if (!isExternalOIDC(cfg) && (!cfg.user_pool_id || !import.meta.env.VITE_COGNITO_USER_CLIENT_ID)) {
           setIsLoading(false);
@@ -360,6 +400,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (config) {
       if (isExternalOIDC(config)) {
+        // Modified by cloudsnacks (FORK_PATCHES.md): not while the tab is on its way to the provider.
+        if (autoSignInRef.current) return;
         // For external IdP, loading is done after callback handling or immediately if no code
         const params = new URLSearchParams(window.location.search);
         if (!params.get("code") || window.location.pathname === "/oauth/link-callback") {

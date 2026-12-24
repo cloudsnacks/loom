@@ -37,6 +37,7 @@ import { listMcpServers } from "@/api/mcp";
 import { listA2aAgents } from "@/api/a2a";
 import { AuthProvider, useAuth, GROUP_SCOPES, type Scope } from "@/contexts/AuthContext";
 import { LoginPage } from "@/pages/LoginPage";
+import { sameOriginPath } from "@/lib/oidcAutoSignIn";
 import { BookOpen, Shield, Bot, Brain, Network, LogOut, User, Settings, Eye, BarChart3, Sun, Moon, Puzzle } from "lucide-react";
 import { AdminDashboardPage } from "./pages/AdminDashboardPage";
 import { ChatPage } from "./pages/ChatPage";
@@ -417,7 +418,8 @@ function AppContent() {
   }
 
   if (window.location.pathname === "/oauth/callback" && isAuthenticated) {
-    const returnPath = sessionStorage.getItem("loom_link_return_url") || "/";
+    // Modified by cloudsnacks (FORK_PATCHES.md): only a path on this site.
+    const returnPath = sameOriginPath(sessionStorage.getItem("loom_link_return_url"), window.location.origin) || "/";
     window.location.replace(returnPath);
     return null;
   }
