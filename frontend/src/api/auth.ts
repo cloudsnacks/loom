@@ -1,6 +1,7 @@
 import { apiFetch, getBaseUrl } from "./client";
 import { assertHttpsUrl, navigateToExternal } from "@/lib/navigation";
 import { checkOIDCCallback } from "@/lib/oidcCallback";
+import { returnPathFor } from "@/lib/oidcAutoSignIn";
 
 export interface AuthConfig {
   provider_type?: string;
@@ -192,7 +193,14 @@ function base64urlEncode(buffer: ArrayBuffer): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-export async function startOIDCLogin(config: AuthConfig): Promise<void> {
+// Modified by cloudsnacks (FORK_PATCHES.md): a sign-in may be started without a press, with
+// `prompt=none`, and records the page to come back to.
+export interface OIDCLoginOptions {
+  /** `none`: the provider answers at once, with a code or an error, and shows no page of its own. */
+  prompt?: "none";
+}
+
+export async function startOIDCLogin(config: AuthConfig, options: OIDCLoginOptions = {}): Promise<void> {
   const codeVerifier = generateRandomString(64);
   const codeChallenge = base64urlEncode(await sha256(codeVerifier));
 
@@ -200,6 +208,10 @@ export async function startOIDCLogin(config: AuthConfig): Promise<void> {
 
   const redirectUri = config.redirect_uri || `${window.location.origin}/oauth/callback`;
   sessionStorage.setItem("oidc_redirect_uri", redirectUri);
+
+  // The page the person was on, with its query, is where the callback sends them back to.
+  const returnPath = returnPathFor(window.location);
+  if (returnPath) sessionStorage.setItem("loom_link_return_url", returnPath);
 
   const params = new URLSearchParams({
     response_type: "code",
@@ -211,12 +223,16 @@ export async function startOIDCLogin(config: AuthConfig): Promise<void> {
     state: generateRandomString(32),
   });
 
-  // Force fresh login prompt when switching users or after IdP change
-  // Modified by cloudsnacks (FORK_PATCHES.md): the flag is in localStorage, so it survives a new tab.
-  const forcePrompt = localStorage.getItem("oidc_force_prompt");
-  if (forcePrompt) {
-    params.set("prompt", forcePrompt);
-    localStorage.removeItem("oidc_force_prompt");
+  if (options.prompt) {
+    params.set("prompt", options.prompt);
+  } else {
+    // Force fresh login prompt when switching users or after IdP change
+    // Modified by cloudsnacks (FORK_PATCHES.md): the flag is in localStorage, so it survives a new tab.
+    const forcePrompt = localStorage.getItem("oidc_force_prompt");
+    if (forcePrompt) {
+      params.set("prompt", forcePrompt);
+      localStorage.removeItem("oidc_force_prompt");
+    }
   }
 
   sessionStorage.setItem("oidc_state", params.get("state")!);
@@ -229,6 +245,14 @@ export async function startOIDCLogin(config: AuthConfig): Promise<void> {
   );
 }
 
+// Modified by cloudsnacks (FORK_PATCHES.md): also called when the provider answers with an error.
+/** Forget the sign-in this tab started: its PKCE verifier, state and redirect URI. */
+export function forgetPendingOIDCLogin(): void {
+  sessionStorage.removeItem("oidc_code_verifier");
+  sessionStorage.removeItem("oidc_redirect_uri");
+  sessionStorage.removeItem("oidc_state");
+}
+
 export async function exchangeOIDCCode(
   code: string,
   returnedState: string | null,
@@ -239,9 +263,7 @@ export async function exchangeOIDCCode(
   const storedState = sessionStorage.getItem("oidc_state");
   const storedVerifier = sessionStorage.getItem("oidc_code_verifier");
   const redirectUri = sessionStorage.getItem("oidc_redirect_uri") || `${window.location.origin}/oauth/callback`;
-  sessionStorage.removeItem("oidc_code_verifier");
-  sessionStorage.removeItem("oidc_redirect_uri");
-  sessionStorage.removeItem("oidc_state");
+  forgetPendingOIDCLogin();
 
   // Only redeem a code that answers a sign-in this tab started (login CSRF).
   const check = checkOIDCCallback(returnedState, storedState, storedVerifier);
