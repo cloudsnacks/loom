@@ -1,6 +1,7 @@
 """Authentication configuration endpoints."""
 import logging
 import os
+import threading
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -11,6 +12,11 @@ from app.services.net_guard import safe_post
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+# Modified by cloudsnacks (FORK_PATCHES.md): code exchanges that may wait for the provider at once.
+# Each one takes a worker thread, of which the whole backend has 40.
+_MAX_EXCHANGES = 10
+_exchanges = threading.BoundedSemaphore(_MAX_EXCHANGES)
 
 
 def _navigable_endpoints_are_safe(idp) -> bool:
@@ -125,29 +131,39 @@ def exchange_token(request: TokenExchangeRequest) -> dict:
     from app.db import SessionLocal
     from app.models.identity_provider import IdentityProvider
 
+    # Modified by cloudsnacks (FORK_PATCHES.md): the database connection is given back before the
+    # provider is asked, and only so many exchanges wait for the provider at a time.
     db = SessionLocal()
     try:
         idp = db.query(IdentityProvider).filter(IdentityProvider.status == "active").first()
         if not idp or not idp.token_endpoint:
             raise HTTPException(status_code=400, detail="No active IdP with token endpoint configured")
+        token_endpoint, client_id, client_secret_arn = idp.token_endpoint, idp.client_id, idp.client_secret_arn
+    finally:
+        db.close()
 
+    if not _exchanges.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429, detail="Many people are signing in. Try again in a moment.", headers={"Retry-After": "2"},
+        )
+    try:
         params = {
             "grant_type": "authorization_code",
-            "client_id": idp.client_id,
+            "client_id": client_id,
             "code": request.code,
             "redirect_uri": request.redirect_uri,
             "code_verifier": request.code_verifier,
         }
 
-        if idp.client_secret_arn:
+        if client_secret_arn:
             from app.services.secrets import get_secret
             region = os.getenv("AWS_REGION", "us-east-1")
-            client_secret = get_secret(idp.client_secret_arn, region)
+            client_secret = get_secret(client_secret_arn, region)
             if client_secret:
                 params["client_secret"] = client_secret
 
         resp = safe_post(
-            idp.token_endpoint,
+            token_endpoint,
             data=params,
             headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
             timeout=10,
@@ -157,7 +173,7 @@ def exchange_token(request: TokenExchangeRequest) -> dict:
             # login code exchange), so the identity provider's response body
             # must not be relayed verbatim to an anonymous caller — it is
             # uncontrolled third-party output. Keep the detail in the log.
-            logger.warning("Token exchange failed (HTTP %d): %s", resp.status_code, resp.text)
+            logger.warning("Token exchange failed (HTTP %d): %.500r", resp.status_code, resp.text)
             raise HTTPException(
                 status_code=resp.status_code,
                 detail="The identity provider rejected the sign-in. Check the server logs for the provider's response.",
@@ -165,4 +181,4 @@ def exchange_token(request: TokenExchangeRequest) -> dict:
 
         return resp.json()
     finally:
-        db.close()
+        _exchanges.release()

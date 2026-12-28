@@ -86,15 +86,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Shutting down Loom backend...")
 
 
+# Modified by cloudsnacks (FORK_PATCHES.md): the API's documentation answers without a sign-in and
+# loads scripts from another host, so it is off unless a development setup asks for it.
+_API_DOCS = os.getenv("LOOM_API_DOCS", "").strip().lower() in ("1", "true", "yes")
+
 # Create FastAPI application
 app = FastAPI(
     title="Loom Backend API",
     description="Backend API for the Loom agent platform",
     version="1.10.5",
     lifespan=lifespan,
-    docs_url="/api/docs",
-    redoc_url="/api/redoc",
-    openapi_url="/api/openapi.json",
+    docs_url="/api/docs" if _API_DOCS else None,
+    redoc_url="/api/redoc" if _API_DOCS else None,
+    openapi_url="/api/openapi.json" if _API_DOCS else None,
 )
 
 # Configure CORS

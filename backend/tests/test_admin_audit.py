@@ -1,5 +1,7 @@
+# Modified by cloudsnacks (FORK_PATCHES.md): the user comes from the sign-in and the time from the server.
 """Tests for admin audit endpoints."""
 import unittest
+from datetime import datetime, timedelta
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -7,6 +9,12 @@ from sqlalchemy.pool import StaticPool
 
 from app.main import app
 from app.db import Base, get_db
+from app.models.audit import AuditLogin
+from app.dependencies.auth import ALL_SCOPES, UserInfo, get_current_user
+
+
+def sign_in(username: str) -> None:
+    app.dependency_overrides[get_current_user] = lambda: UserInfo(sub=f"sub-{username}", username=username, groups=[], scopes=ALL_SCOPES.copy())
 
 
 class TestAuditLogin(unittest.TestCase):
@@ -32,6 +40,8 @@ class TestAuditLogin(unittest.TestCase):
                 pass
 
         app.dependency_overrides[get_db] = override_get_db
+        sign_in("user-1")
+        self.addCleanup(app.dependency_overrides.clear)
         self.client = TestClient(app)
 
     def tearDown(self):
@@ -67,6 +77,7 @@ class TestAuditLogin(unittest.TestCase):
             "user_id": "user-1",
             "browser_session_id": "sess-1",
         })
+        sign_in("user-2")
         self.client.post("/api/admin/audit/login", json={
             "user_id": "user-2",
             "browser_session_id": "sess-2",
@@ -100,6 +111,8 @@ class TestAuditAction(unittest.TestCase):
                 pass
 
         app.dependency_overrides[get_db] = override_get_db
+        sign_in("user-1")
+        self.addCleanup(app.dependency_overrides.clear)
         self.client = TestClient(app)
 
     def tearDown(self):
@@ -177,6 +190,8 @@ class TestAuditPageView(unittest.TestCase):
                 pass
 
         app.dependency_overrides[get_db] = override_get_db
+        sign_in("user-1")
+        self.addCleanup(app.dependency_overrides.clear)
         self.client = TestClient(app)
 
     def tearDown(self):
@@ -253,6 +268,8 @@ class TestAuditSessions(unittest.TestCase):
                 pass
 
         app.dependency_overrides[get_db] = override_get_db
+        sign_in("user-1")
+        self.addCleanup(app.dependency_overrides.clear)
         self.client = TestClient(app)
 
     def tearDown(self):
@@ -300,6 +317,8 @@ class TestAuditSessions(unittest.TestCase):
     def test_session_timeline(self):
         """Test getting chronological timeline for a session."""
         self._seed_session_data()
+        self.session.query(AuditLogin).update({"logged_in_at": datetime.utcnow() - timedelta(hours=1)})
+        self.session.commit()
 
         response = self.client.get("/api/admin/audit/sessions/sess-xyz/timeline")
         self.assertEqual(response.status_code, 200)
@@ -340,6 +359,8 @@ class TestAuditSummary(unittest.TestCase):
                 pass
 
         app.dependency_overrides[get_db] = override_get_db
+        sign_in("user-1")
+        self.addCleanup(app.dependency_overrides.clear)
         self.client = TestClient(app)
 
     def tearDown(self):
@@ -350,6 +371,7 @@ class TestAuditSummary(unittest.TestCase):
 
     def test_summary_empty(self):
         """Test summary with no data."""
+        sign_in("user-1")
         response = self.client.get("/api/admin/audit/summary")
         self.assertEqual(response.status_code, 200)
         data = response.json()
@@ -369,6 +391,7 @@ class TestAuditSummary(unittest.TestCase):
             "browser_session_id": "sess-1",
             "logged_in_at": "2026-03-20T10:00:00Z",
         })
+        sign_in("user-2")
         self.client.post("/api/admin/audit/login", json={
             "user_id": "user-2",
             "browser_session_id": "sess-2",
@@ -390,6 +413,7 @@ class TestAuditSummary(unittest.TestCase):
             "action_type": "invoke",
             "performed_at": "2026-03-20T10:10:00Z",
         })
+        sign_in("user-2")
         self.client.post("/api/admin/audit/action", json={
             "user_id": "user-2",
             "browser_session_id": "sess-2",
@@ -407,6 +431,7 @@ class TestAuditSummary(unittest.TestCase):
             "duration_seconds": 60,
         })
 
+        sign_in("user-1")
         response = self.client.get("/api/admin/audit/summary")
         self.assertEqual(response.status_code, 200)
         data = response.json()
@@ -418,6 +443,45 @@ class TestAuditSummary(unittest.TestCase):
         self.assertIn("AgentCatalog", data["page_views_by_page"])
         self.assertEqual(data["page_views_by_page"]["AgentCatalog"]["count"], 1)
         self.assertEqual(data["page_views_by_page"]["AgentCatalog"]["total_duration_seconds"], 60)
+
+
+class TestAuditSaysWhoAndWhen(TestAuditLogin):
+    """What the caller says of itself and of the time is not what is recorded."""
+
+    BODY = {
+        "user_id": "somebody-else", "browser_session_id": "s", "action_category": "agent", "action_type": "delete", "page_name": "Admin",
+        "logged_in_at": "2001-01-01T00:00:00Z", "performed_at": "2001-01-01T00:00:00Z", "entered_at": "2001-01-01T00:00:00Z",
+    }
+
+    def test_user_and_time_come_from_the_server(self):
+        for event, when in (("login", "logged_in_at"), ("action", "performed_at"), ("pageview", "entered_at")):
+            with self.subTest(event=event):
+                answer = self.client.post(f"/api/admin/audit/{event}", json=self.BODY)
+                self.assertEqual(answer.status_code, 201)
+                self.assertEqual(answer.json()["user_id"], "user-1")
+                recorded = datetime.fromisoformat(answer.json()[when].rstrip("Z"))
+                self.assertLess(abs(datetime.utcnow() - recorded), timedelta(minutes=1))
+
+    def test_who_has_no_name_is_recorded_by_subject(self):
+        app.dependency_overrides[get_current_user] = lambda: UserInfo(sub="sub-7", username="", groups=[], scopes=set())
+        self.assertEqual(self.client.post("/api/admin/audit/login", json=self.BODY).json()["user_id"], "sub-7")
+
+    def test_a_page_view_began_as_long_ago_as_it_lasted(self):
+        for said, kept in ((120, 120), (-5, 0), (10**30, 86400)):
+            with self.subTest(said=said):
+                answer = self.client.post("/api/admin/audit/pageview", json={**self.BODY, "duration_seconds": said}).json()
+                self.assertEqual(answer["duration_seconds"], kept)
+                began = datetime.fromisoformat(answer["entered_at"].rstrip("Z"))
+                self.assertLess(abs(datetime.utcnow() - timedelta(seconds=kept) - began), timedelta(minutes=1))
+
+    def test_text_is_one_short_line(self):
+        long = "x\x00y\nz\u200b" + "w" * 100_000
+        for event, fields in (("login", ["browser_session_id"]), ("action", ["browser_session_id", "action_category", "action_type", "resource_name"]), ("pageview", ["browser_session_id", "page_name"])):
+            with self.subTest(event=event):
+                answer = self.client.post(f"/api/admin/audit/{event}", json={**self.BODY, **{f: long for f in fields}})
+                self.assertEqual(answer.status_code, 201)
+                for field in fields:
+                    self.assertEqual(answer.json()[field], "x y z " + "w" * 194)
 
 
 if __name__ == "__main__":
