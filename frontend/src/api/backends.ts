@@ -2,6 +2,11 @@ import { apiFetch } from "./client";
 import type { AgentResponse } from "./types";
 import type { AgentBackendInfo, BackendAgentRequest, BackendInfo } from "@/lib/backends";
 
+/** Whether an agent here reports its usage: without one, limits and usage pages say nothing. */
+export function usageInUse(): Promise<boolean> {
+  return apiFetch<{ in_use: boolean }>("/api/backends/usage").then((r) => r.in_use);
+}
+
 export function listBackends(): Promise<BackendInfo[]> {
   return apiFetch<BackendInfo[]>("/api/backends");
 }

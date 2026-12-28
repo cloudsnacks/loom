@@ -26,9 +26,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 
-from sqlalchemy import false, func, or_
+from sqlalchemy import case, false, func, or_
 from sqlalchemy.orm import Query, Session
 
+# Modified by cloudsnacks (FORK_PATCHES.md): agents on another backend.
+from app.backends.usage import agents_without_agentcore_rates, agents_without_usage
 from app.dependencies.auth import UserInfo
 from app.models.agent import Agent
 from app.models.invocation import Invocation
@@ -170,6 +172,8 @@ def _scoped_query(db: Session, scope: BreakdownScope, days: int) -> Query:
             else query.filter(false())
     if scope.agent_ids is not None:
         query = query.filter(InvocationSession.agent_id.in_(scope.agent_ids or [-1]))
+    if without := agents_without_usage(db):
+        query = query.filter(InvocationSession.agent_id.notin_(without))
     if days > 0:
         query = query.filter(Invocation.created_at >= datetime.utcnow() - timedelta(days=days))
     return query
@@ -201,8 +205,16 @@ def _apply_filters(query: Query, filters: BreakdownFilters, agents: dict[int, Ag
     return query
 
 
+# What only AgentCore's rates give a price.
+AGENTCORE_RATED = ("duration_ms", "idle_cpu_cost", "idle_memory_cost")
+
+
 def _sums_by(query: Query, key_column: Any) -> list[tuple[Any, dict[str, float]]]:
-    columns = [func.count(Invocation.id)] + [func.sum(c) for c in SUM_COLUMNS.values()]
+    unrated = agents_without_agentcore_rates(query.session)
+    columns = [func.count(Invocation.id)] + [
+        func.sum(case((InvocationSession.agent_id.in_(unrated), 0), else_=c) if unrated and name in AGENTCORE_RATED else c)
+        for name, c in SUM_COLUMNS.items()
+    ]
     entities = [key_column, *columns] if key_column is not None else columns
     rows = query.with_entities(*entities)
     if key_column is not None:

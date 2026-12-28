@@ -701,7 +701,11 @@ def _agent_response(agent: Agent, db: Session) -> AgentResponse:
     # Recompute per-invocation runtime costs at view time (matching _apply_view_time_costs)
     from app.routers.settings import get_cpu_io_wait_discount
     io_discount = get_cpu_io_wait_discount(db)
-    invocations = base_q.all()
+    # Modified by cloudsnacks (FORK_PATCHES.md): AgentCore's rates are for its own agents.
+    if backend_agents.is_backend_agent(agent):
+        invocations, total_idle_mem = [], 0.0
+    else:
+        invocations = base_q.all()
     rt_cpu = 0.0
     rt_mem_compute = 0.0
     for inv in invocations:

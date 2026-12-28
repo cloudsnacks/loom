@@ -149,6 +149,11 @@ class Agent(Base):
         """
         if self.source == "harness":
             return True
+        # Modified by cloudsnacks (FORK_PATCHES.md): another backend says whether it reports usage.
+        if self.source == "backend":
+            from app.backends.usage import backend_reports_usage
+
+            return backend_reports_usage(self.backend)
         return self.source == "deploy" and self.agent_framework in ("strands", "adk")
 
     def get_default_model_id(self) -> str | None:

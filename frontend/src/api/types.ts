@@ -1270,6 +1270,8 @@ export interface AgentCostSummary {
   total_stm_cost: number;
   total_ltm_cost: number;
   avg_cost_per_invocation: number;
+  /** False when nothing is known about what its runs cost. */
+  priced?: boolean;
 }
 
 /** Dimension a cost breakdown is grouped by (issue #21). */

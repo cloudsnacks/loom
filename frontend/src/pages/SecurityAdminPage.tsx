@@ -1,4 +1,6 @@
+// Modified by cloudsnacks (FORK_PATCHES.md): "Usage limits" only where an agent reports its usage.
 import { useState } from "react";
+import { useUsageInUse } from "@/hooks/useUsageInUse";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { RoleManagementPanel } from "@/components/RoleManagementPanel";
 import { AuthorizerManagementPanel } from "@/components/AuthorizerManagementPanel";
@@ -13,6 +15,7 @@ type SecurityTab = "identity" | "roles" | "authorizers" | "approvals" | "usage-l
 
 export function SecurityAdminPage({ readOnly, canEditIdentityProviders = false, agents = [] }: { readOnly?: boolean; canEditIdentityProviders?: boolean; agents?: AgentResponse[] }) {
   const [activeTab, setActiveTab] = useState<SecurityTab>("identity");
+  const usage = useUsageInUse();
   const [counts, setCounts] = useState<Partial<Record<SecurityTab, number>>>({});
 
   const setCount = (tab: SecurityTab) => (n: number) => setCounts((prev) => (prev[tab] === n ? prev : { ...prev, [tab]: n }));
@@ -22,7 +25,7 @@ export function SecurityAdminPage({ readOnly, canEditIdentityProviders = false, 
     { key: "roles", label: "IAM roles" },
     { key: "authorizers", label: "Authorizers" },
     { key: "approvals", label: "Approval policies" },
-    { key: "usage-limits", label: "Usage limits" },
+    ...(usage ? [{ key: "usage-limits" as const, label: "Usage limits" }] : []),
   ];
 
   return (
@@ -48,7 +51,7 @@ export function SecurityAdminPage({ readOnly, canEditIdentityProviders = false, 
         <TabsContent value="roles" className="pt-4"><RoleManagementPanel readOnly={readOnly} agents={agents} onCountChange={setCount("roles")} /></TabsContent>
         <TabsContent value="authorizers" className="pt-4"><AuthorizerManagementPanel readOnly={readOnly} onCountChange={setCount("authorizers")} /></TabsContent>
         <TabsContent value="approvals" className="pt-4"><ApprovalPolicyPanel readOnly={readOnly} onCountChange={setCount("approvals")} /></TabsContent>
-        <TabsContent value="usage-limits" className="pt-4"><UsageLimitsPanel readOnly={readOnly} onCountChange={setCount("usage-limits")} /></TabsContent>
+        {usage && <TabsContent value="usage-limits" className="pt-4"><UsageLimitsPanel readOnly={readOnly} onCountChange={setCount("usage-limits")} /></TabsContent>}
       
       </Tabs>
     </div>

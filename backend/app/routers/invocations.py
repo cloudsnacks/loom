@@ -411,7 +411,7 @@ def _get_io_discount(db: Session) -> float:
     return get_cpu_io_wait_discount(db)
 
 
-def _apply_view_time_costs(inv_dict: dict, io_discount: float) -> dict:
+def _apply_view_time_costs(inv_dict: dict, io_discount: float, agent: Agent) -> dict:
     """Recompute runtime costs at view time using current pricing defaults.
 
     When client_duration_ms is available, CPU and memory costs are recomputed
@@ -419,6 +419,10 @@ def _apply_view_time_costs(inv_dict: dict, io_discount: float) -> dict:
     Falls back to applying only the I/O wait discount on stored CPU cost.
     """
     from app.routers.agents import AGENTCORE_RUNTIME_PRICING
+    # Modified by cloudsnacks (FORK_PATCHES.md): AgentCore's rates are for its own agents.
+    if backend_agents.is_backend_agent(agent):
+        inv_dict.update(dict.fromkeys(("compute_cpu_cost", "compute_memory_cost", "idle_timeout_cost", "idle_cpu_cost", "idle_memory_cost")))
+        return inv_dict
     duration_ms = inv_dict.get("client_duration_ms")
     if duration_ms is not None and duration_ms > 0:
         hours = duration_ms / 1000 / 3600
@@ -442,6 +446,8 @@ def _backfill_idle_costs(session: InvocationSession, live_status: str, db: Sessi
       2. Last invocation + session expired: the session has fully idled out.
          Idle duration = idle_timeout_seconds.
     """
+    if backend_agents.is_backend_agent(session.agent):  # Modified by cloudsnacks (FORK_PATCHES.md)
+        return
     invocations = db.query(Invocation).filter(
         Invocation.session_id == session.session_id,
         Invocation.status.in_(("complete", "streaming", "pending")),
@@ -2631,7 +2637,7 @@ def list_sessions(
         live_status = compute_live_status(session, db)
         _backfill_idle_costs(session, live_status, db)
         sdict = session.to_dict()
-        sdict["invocations"] = [_apply_view_time_costs(inv, io_discount) for inv in sdict.get("invocations", [])]
+        sdict["invocations"] = [_apply_view_time_costs(inv, io_discount, session.agent) for inv in sdict.get("invocations", [])]
         result.append(SessionResponse(**sdict, live_status=live_status))
     return result
 
@@ -2653,7 +2659,7 @@ def get_session(
     from app.routers.settings import get_cpu_io_wait_discount
     io_discount = get_cpu_io_wait_discount(db)
     sdict = session.to_dict()
-    sdict["invocations"] = [_apply_view_time_costs(inv, io_discount) for inv in sdict.get("invocations", [])]
+    sdict["invocations"] = [_apply_view_time_costs(inv, io_discount, session.agent) for inv in sdict.get("invocations", [])]
     return SessionResponse(**sdict, live_status=live_status)
 
 
@@ -2716,4 +2722,4 @@ def get_invocation(
 
     from app.routers.settings import get_cpu_io_wait_discount
     io_discount = get_cpu_io_wait_discount(db)
-    return InvocationResponse(**_apply_view_time_costs(invocation.to_dict(), io_discount))
+    return InvocationResponse(**_apply_view_time_costs(invocation.to_dict(), io_discount, session.agent))

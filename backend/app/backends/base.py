@@ -39,6 +39,8 @@ class Capability(str, Enum):
     CHECKPOINTS = "checkpoints"
     VPC = "vpc"
     REGISTRY = "registry"
+    # Reports the tokens of each turn, so usage limits and the usage pages mean something for its agents.
+    USAGE = "usage"
 
 
 @dataclass(frozen=True)

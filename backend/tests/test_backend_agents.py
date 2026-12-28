@@ -296,6 +296,61 @@ class TestBackendAgents(unittest.TestCase):
         )
         self.assertEqual(self.backend.invoked[1][1].session_id, end["session_id"])
 
+    def _turn(self) -> tuple[int, str]:
+        self.backend.state = DeploymentState.READY
+        agent_id = self._create().json()["id"]
+        body = self.client.post(f"/api/agents/{agent_id}/invoke", json={"prompt": "Hi"}).text
+        invocation = self.db.query(Invocation).one()
+        invocation.client_duration_ms = 3_600_000.0
+        invocation.idle_memory_cost = 0.5  # as an earlier version stored it
+        self.db.commit()
+        return agent_id, _events(body)[0][1]["session_id"]
+
+    def test_a_run_elsewhere_is_not_priced_at_agentcores_rates(self) -> None:
+        agent_id, session_id = self._turn()
+        for sessions in (self.client.get(f"/api/agents/{agent_id}/sessions").json()[0],
+                         self.client.get(f"/api/agents/{agent_id}/sessions/{session_id}").json()):
+            (run,) = sessions["invocations"]
+            self.assertEqual(run["input_tokens"], 12)
+            for cost in ("compute_cpu_cost", "compute_memory_cost", "idle_memory_cost"):
+                self.assertIsNone(run[cost], cost)
+        costs = self.client.get("/api/dashboard/costs").json()
+        (row,) = costs["agents"]
+        self.assertFalse(row["priced"])
+        self.assertEqual((row["total_invocations"], row["total_input_tokens"]), (1, 12))
+        for total in ("total_compute_cpu_cost", "total_compute_memory_cost", "total_idle_memory_cost"):
+            self.assertEqual((row[total], costs[total]), (0, 0), total)
+
+    def test_usage_pages_are_for_backends_that_report_usage(self) -> None:
+        agent_id, _ = self._turn()
+
+        def seen() -> tuple[bool, bool, int, str | None]:
+            return (
+                self.client.get("/api/backends/usage").json()["in_use"],
+                self.client.get(f"/api/agents/{agent_id}").json()["usage_tracked"],
+                len(self.client.get("/api/dashboard/costs/breakdown").json()["rows"]),
+                self.db.query(Invocation).order_by(Invocation.id.desc()).first().usage_source,
+            )
+
+        with patch.dict("os.environ", {"LOOM_DEFAULT_BACKEND": "fake"}):
+            self.assertEqual(seen(), (False, False, 0, None))
+            self.backend.supported.add(Capability.USAGE)
+            self.client.post(f"/api/agents/{agent_id}/invoke", json={"prompt": "Hi"})
+            self.assertEqual(seen(), (True, True, 1, "agent_reported"))
+            row = self.client.get("/api/dashboard/costs/breakdown").json()["rows"][0]
+            self.assertEqual((row["total_invocations"], row["runtime_cost"]), (2, 0))
+
+    def test_an_agent_on_agentcore_brings_the_usage_pages(self) -> None:
+        with patch.dict("os.environ", {"LOOM_DEFAULT_BACKEND": "fake"}):
+            self.assertFalse(self.client.get("/api/backends/usage").json()["in_use"])
+            self.db.add(Agent(arn="arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/r", runtime_id="r", name="r",
+                              region="us-east-1", account_id="123456789012", source="register"))
+            self.db.commit()
+            self.assertTrue(self.client.get("/api/backends/usage").json()["in_use"])
+        self.db.query(Agent).delete()
+        self.db.commit()
+        self.assertTrue(self.client.get("/api/backends/usage").json()["in_use"], "AgentCore is offered first")
+
     def test_a_failed_invoke_ends_with_an_error_event(self) -> None:
         agent_id = self._create().json()["id"]
         self.backend.fail = "invoke"

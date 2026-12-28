@@ -657,7 +657,7 @@ export function CatalogPage({
                         <TableCell className="text-xs text-muted-foreground">
                           <div className="flex items-center gap-1.5">
                             <span>{agent.source === "harness" ? "MANAGED" : agent.source === "deploy" ? "CUSTOM" : agent.source ?? "\u2014"}</span>
-                            {agent.usage_tracked === false && <UsageNotTrackedPill />}
+                            {agent.usage_tracked === false && agent.source !== "backend" && <UsageNotTrackedPill />}
                           </div>
                         </TableCell>
                         <TableCell className="text-xs text-muted-foreground">

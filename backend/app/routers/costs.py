@@ -15,7 +15,10 @@ from app.models.invocation import Invocation
 from app.models.session import InvocationSession
 from app.routers.agents import AGENTCORE_RUNTIME_PRICING
 from app.models.memory import Memory
+# Modified by cloudsnacks (FORK_PATCHES.md): AgentCore's rates are for its own agents.
+from app.backends.agents import is_backend_agent
 from app.services.cost_breakdown import (
+    AGENTCORE_RATED,
     DIMENSIONS,
     SELF_DIMENSIONS,
     SUM_COLUMNS,
@@ -143,12 +146,15 @@ def get_cost_dashboard(
             sums["invocations"] = inv_count
             for name, column in SUM_COLUMNS.items():
                 sums[name] = q.with_entities(func.sum(column)).scalar() or 0
+        if is_backend_agent(agent):
+            sums.update(dict.fromkeys(AGENTCORE_RATED, 0))
         derived = derive_costs(sums, cpu_factor, AGENTCORE_RUNTIME_PRICING)
 
         entry: dict[str, Any] = {
             "agent_id": agent.id,
             "agent_name": agent.name,
             "model_id": None,
+            "priced": not is_backend_agent(agent) or derived["total_cost"] > 0,
             **{k: derived[k] for k in _ZERO_COSTS},
             "avg_cost_per_invocation": derived["avg_cost_per_invocation"],
         }

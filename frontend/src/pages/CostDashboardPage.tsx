@@ -15,6 +15,7 @@ import { trackAction } from "@/api/audit";
 import { ScrollText, Loader2, ChevronRight, ChevronDown } from "lucide-react";
 import { formatCost, formatTokens } from "@/lib/costBreakdown";
 import { CostBreakdownCard } from "@/components/CostBreakdownCard";
+import { useUsageInUse } from "@/hooks/useUsageInUse";
 
 interface CostDashboardPageProps {
   readOnly?: boolean;
@@ -74,6 +75,7 @@ let _actualsCache: CostActualsResponse | null = null;
 
 export function CostDashboardPage({ groupRestriction, days }: CostDashboardPageProps) {
   const { user, browserSessionId } = useAuth();
+  const usage = useUsageInUse();
   const [data, setData] = useState<CostDashboardResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [sortCol, setSortCol] = useState<string | null>("total");
@@ -331,8 +333,8 @@ export function CostDashboardPage({ groupRestriction, days }: CostDashboardPageP
                               <div className="bg-chart-3" style={{ width: `${memPct}%` }} />
                             </div>
                           </TableCell>
-                          <TableCell className="text-right font-mono text-[11.5px] text-muted-foreground tabular-nums">{formatCost(a.avg_cost_per_invocation)}</TableCell>
-                          <TableCell className="text-right font-mono text-[12.5px] font-semibold tabular-nums">{formatCost(total)}</TableCell>
+                          <TableCell className="text-right font-mono text-[11.5px] text-muted-foreground tabular-nums">{a.priced === false ? "—" : formatCost(a.avg_cost_per_invocation)}</TableCell>
+                          <TableCell className="text-right font-mono text-[12.5px] font-semibold tabular-nums">{a.priced === false ? "—" : formatCost(total)}</TableCell>
                         </TableRow>
                       );
                     })}
@@ -370,7 +372,7 @@ export function CostDashboardPage({ groupRestriction, days }: CostDashboardPageP
             </Card>
 
             {/* by user, group or day, with filters (issue #21) */}
-            <CostBreakdownCard days={days} refreshKey={data} groupRestriction={groupRestriction} />
+            {usage && <CostBreakdownCard days={days} refreshKey={data} groupRestriction={groupRestriction} />}
 
             {/* Memory actuals detail (secondary, appears once actuals are pulled) */}
             {actuals && actuals.memory.length > 0 && (
