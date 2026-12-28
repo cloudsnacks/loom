@@ -77,7 +77,7 @@ Runtime configuration is sourced from `etc/environment.sh`:
 | `LOOM_ARTIFACT_BUCKET` | S3 bucket for agent deployment artifacts | — |
 | `LOOM_COGNITO_USER_POOL_ID` | Cognito User Pool ID for user authentication | — |
 | `LOOM_COGNITO_REGION` | Region of the Cognito pool | `AWS_REGION` |
-| `LOOM_COGNITO_USER_CLIENT_ID` | Cognito user app client ID (auto-included in agent `allowedClients` on deploy) | — |
+| `LOOM_COGNITO_USER_CLIENT_ID` | Cognito user app client ID (auto-included in agent `allowedClients` on deploy, and the client the frontend signs in with) | — |
 | `LOOM_ALLOWED_ORIGINS` | Comma-separated additional CORS origins for deployed environments | — |
 | `LOOM_API_DOCS` | `true` serves the API's documentation at `/api/docs`, `/api/redoc` and `/api/openapi.json`, to anybody. For development | off |
 | `LOOM_REGISTRY_ID` | AWS Agent Registry ID (bootstrap fallback; prefer Settings page configuration) | — |
