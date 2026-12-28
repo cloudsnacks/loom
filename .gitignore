@@ -23,7 +23,7 @@ notes.md
 *_output.yaml
 .omni/
 .claude/
-.github/
+# Modified by cloudsnacks (FORK_PATCHES.md): the fork has workflows, so .github/ is not ignored.
 .cursor/
 .kiro/
 .agents/
