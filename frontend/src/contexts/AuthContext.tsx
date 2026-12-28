@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { assertHttpsUrl, navigateToExternal } from "@/lib/navigation";
-import { endSessionUrl, tokensAfterRefresh } from "@/lib/oidcSession";
+import { endSessionUrl, isRefused, onceAtATime, tokensAfterRefresh } from "@/lib/oidcSession";
 import { AUTO_SIGN_IN_KEY, sameOriginPath, shouldAutoSignIn } from "@/lib/oidcAutoSignIn";
 import {
   fetchAuthConfig,
@@ -183,15 +183,20 @@ function issuedBySameHost(token: string, url: string): boolean {
 
 // Modified by cloudsnacks (FORK_PATCHES.md): a public client of a generic OIDC provider
 // refreshes its tokens at the provider. Returns null when it cannot (no refresh token, a
-// confidential client, or the provider refused), and the caller then ends the session.
+// confidential client, or the provider refused), and the caller then ends the session. Throws
+// when the provider gave no usable answer, which leaves the session as it is.
 async function refreshExternalTokens(current: AuthTokens, cfg: AuthConfig): Promise<AuthTokens | null> {
   if (!current.refreshToken || cfg.client_type === "confidential" || !cfg.token_endpoint) return null;
   try {
     return tokensAfterRefresh(current, await refreshOIDCTokens(current.refreshToken, cfg));
-  } catch {
-    return null;
+  } catch (e) {
+    if (isRefused(e)) return null;
+    throw e;
   }
 }
+
+/** How long to wait after a refresh that got no answer. */
+const REFRESH_AGAIN_MS = 10_000;
 
 function isExternalOIDC(cfg: AuthConfig | null): boolean {
   return !!cfg?.provider_type && cfg.provider_type !== "cognito";
@@ -253,6 +258,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Modified by cloudsnacks (FORK_PATCHES.md): true while this tab is on its way to the provider
   // without a press, so the login page is not shown in between.
   const autoSignInRef = useRef(false);
+  // Modified by cloudsnacks (FORK_PATCHES.md): to the provider with `prompt=none`, once, unless
+  // the person signed out. Whether the tab is on its way.
+  const signInByItself = useCallback((cfg: AuthConfig, signedIn: boolean): boolean => {
+    if (!shouldAutoSignIn({
+      signedIn,
+      attempted: sessionStorage.getItem(AUTO_SIGN_IN_KEY) !== null,
+      signedOut: localStorage.getItem("oidc_force_prompt") !== null,
+      pathname: window.location.pathname,
+      search: window.location.search,
+    })) return false;
+    autoSignInRef.current = true;
+    sessionStorage.setItem(AUTO_SIGN_IN_KEY, "1");
+    startOIDCLogin(cfg, { prompt: "none" }).catch((e: unknown) => {
+      console.error("Automatic sign-in failed:", e);
+      autoSignInRef.current = false;
+      setIsLoading(false);
+    });
+    return true;
+  }, []);
 
   // Process OIDC callback code
   const handleOIDCCallback = useCallback(async (code: string, state: string | null, cfg: AuthConfig) => {
@@ -369,22 +393,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // Modified by cloudsnacks (FORK_PATCHES.md): a tab without a session goes to the provider
         // by itself, once, with `prompt=none`: while the provider still has the person's session
         // it sends them straight back signed in. Not after a sign-out, when the provider must ask.
-        if (isExternalOIDC(cfg) && shouldAutoSignIn({
-          signedIn: tokensRef.current !== null,
-          attempted: sessionStorage.getItem(AUTO_SIGN_IN_KEY) !== null,
-          signedOut: localStorage.getItem("oidc_force_prompt") !== null,
-          pathname: window.location.pathname,
-          search: window.location.search,
-        })) {
-          autoSignInRef.current = true;
-          sessionStorage.setItem(AUTO_SIGN_IN_KEY, "1");
-          startOIDCLogin(cfg, { prompt: "none" }).catch((e: unknown) => {
-            console.error("Automatic sign-in failed:", e);
-            autoSignInRef.current = false;
-            setIsLoading(false);
-          });
-          return;
-        }
+        if (isExternalOIDC(cfg) && signInByItself(cfg, tokensRef.current !== null)) return;
 
         // If no Cognito pool and no external IdP, skip auth
         if (!isExternalOIDC(cfg) && (!cfg.user_pool_id || !import.meta.env.VITE_COGNITO_USER_CLIENT_ID)) {
@@ -394,7 +403,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .catch(() => {
         setIsLoading(false);
       });
-  }, [handleOIDCCallback]);
+  }, [handleOIDCCallback, signInByItself]);
 
   // Mark loading done once config is loaded (if pool is configured, user must log in)
   useEffect(() => {
@@ -413,6 +422,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [config]);
 
+  // Modified by cloudsnacks (FORK_PATCHES.md): the one refresh at a generic OIDC provider, for the
+  // timer and for every request that got a 401. The new access token, or null when the session is
+  // over; then the tab goes to the provider, which may still know the person.
+  const renewRef = useRef<(() => Promise<string | null>) | null>(null);
+  renewRef.current ??= onceAtATime(async () => {
+    const current = tokensRef.current;
+    const cfg = configRef.current;
+    if (!current || !cfg) return null;
+    const refreshed = await refreshExternalTokens(current, cfg);
+    // Signed out, or signed in anew, while the provider was asked.
+    if (tokensRef.current !== current) return tokensRef.current?.accessToken ?? null;
+    // At once and not with the next render: the old refresh token must not be sent again.
+    tokensRef.current = refreshed;
+    setTokens(refreshed);
+    setAuthToken(refreshed?.accessToken ?? null);
+    if (refreshed) return refreshed.accessToken;
+    setUser(null);
+    if (signInByItself(cfg, false)) setIsLoading(true);
+    return null;
+  });
+
   const scheduleRefresh = useCallback(
     (accessToken: string, refreshToken: string) => {
       if (refreshTimerRef.current) {
@@ -424,23 +454,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const exp = claims.exp as number;
         const refreshIn = Math.max((exp - Date.now() / 1000 - 60) * 1000, 0);
 
-        refreshTimerRef.current = setTimeout(async () => {
+        const refresh = async () => {
           // Modified by cloudsnacks (FORK_PATCHES.md): the current config, not the one from when
           // the timer was set (null for a session restored on page load), and a refresh at the
           // provider before giving up.
           const config = configRef.current;
           if (!config) return;
           if (isExternalOIDC(config)) {
-            const refreshed = tokensRef.current && await refreshExternalTokens(tokensRef.current, config);
-            if (refreshed) {
-              setTokens(refreshed);
-              setAuthToken(refreshed.accessToken);
-              scheduleRefresh(refreshed.accessToken, refreshed.refreshToken);
-              return;
+            try {
+              const renewed = await renewRef.current!();
+              if (renewed) scheduleRefresh(renewed, tokensRef.current?.refreshToken ?? "");
+            } catch {
+              if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+              refreshTimerRef.current = setTimeout(refresh, REFRESH_AGAIN_MS);
             }
-            setTokens(null);
-            setUser(null);
-            setAuthToken(null);
             return;
           }
           try {
@@ -464,7 +491,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             setUser(null);
             setAuthToken(null);
           }
-        }, refreshIn);
+        };
+        refreshTimerRef.current = setTimeout(refresh, refreshIn);
       } catch {
         // Cannot decode token
       }
@@ -484,22 +512,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         try {
           const payload = currentTokens.accessToken.split(".")[1] ?? "";
           const claims = JSON.parse(atob(payload));
+          // Modified by cloudsnacks (FORK_PATCHES.md): the request may have left with the token
+          // before this one, so it is sent once more.
           if (claims.exp && claims.exp > Date.now() / 1000) {
-            return null;
+            return currentTokens.accessToken;
           }
         } catch { /* can't verify — clear to be safe */ }
         // Modified by cloudsnacks (FORK_PATCHES.md): try a refresh at the provider first.
-        const refreshed = await refreshExternalTokens(currentTokens, currentConfig);
-        if (refreshed) {
-          setTokens(refreshed);
-          setAuthToken(refreshed.accessToken);
-          scheduleRefresh(refreshed.accessToken, refreshed.refreshToken);
-          return refreshed.accessToken;
+        try {
+          const renewed = await renewRef.current!();
+          if (renewed) scheduleRefresh(renewed, tokensRef.current?.refreshToken ?? "");
+          return renewed;
+        } catch {
+          return null;
         }
-        setTokens(null);
-        setUser(null);
-        setAuthToken(null);
-        return null;
       }
       try {
         const result = await refreshTokens(

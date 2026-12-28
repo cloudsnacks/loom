@@ -2,6 +2,7 @@ import { apiFetch, getBaseUrl } from "./client";
 import { assertHttpsUrl, navigateToExternal } from "@/lib/navigation";
 import { checkOIDCCallback } from "@/lib/oidcCallback";
 import { returnPathFor } from "@/lib/oidcAutoSignIn";
+import { RefreshFailed } from "@/lib/oidcSession";
 
 export interface AuthConfig {
   provider_type?: string;
@@ -328,7 +329,7 @@ export async function refreshOIDCTokens(
     }),
   });
   if (!response.ok) {
-    throw new Error(`Token refresh failed: ${response.status}`);
+    throw new RefreshFailed(response.status);
   }
   return response.json();
 }

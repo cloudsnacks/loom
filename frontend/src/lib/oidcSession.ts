@@ -10,6 +10,42 @@ export interface SessionTokens {
   refreshToken: string;
 }
 
+/** The provider's answer to a refresh, when it was not tokens. */
+export class RefreshFailed extends Error {
+  status: number;
+
+  constructor(status: number) {
+    super(`Token refresh failed: ${status}`);
+    this.status = status;
+    this.name = "RefreshFailed";
+  }
+}
+
+/**
+ * Whether a failed refresh means that the session is over: the token endpoint answers 400
+ * (`invalid_grant`) or 401 (`invalid_client`) then, by RFC 6749. No answer (a phone that has just
+ * woken up has no network yet), a proxy's 403, a 429 and a 5xx say nothing about the session.
+ */
+export function isRefused(error: unknown): boolean {
+  return error instanceof RefreshFailed && (error.status === 400 || error.status === 401);
+}
+
+/**
+ * `work`, run once at a time: whoever calls while it runs gets the same result.
+ *
+ * A provider that rotates refresh tokens takes the second use of one for theft and ends the
+ * session, and a page that wakes up with an expired access token gets a 401 on every request.
+ */
+export function onceAtATime<T>(work: () => Promise<T>): () => Promise<T> {
+  let running: Promise<T> | null = null;
+  return () => {
+    running ??= work().finally(() => {
+      running = null;
+    });
+    return running;
+  };
+}
+
 /** The session after a refresh: the provider may rotate the refresh token and omit the ID token. */
 export function tokensAfterRefresh(
   current: SessionTokens,
