@@ -71,3 +71,21 @@ export function endSessionUrl(endpoint: string, clientId: string, returnUrl: str
   if (idTokenHint) url.searchParams.set("id_token_hint", idTokenHint);
   return url.toString();
 }
+
+/** Whether an issuer URL is that of an Amazon Cognito user pool. */
+export function isCognitoIssuer(issuer: string | undefined): boolean {
+  return /^https:\/\/(issuer-)?cognito-idp\.[a-z0-9-]+\.amazonaws\.com(\.cn)?\/[A-Za-z0-9_-]+$/.test(issuer ?? "");
+}
+
+/**
+ * Cognito's sign-out URL, which takes parameters of its own. `returnUrl` has to be among the app
+ * client's allowed sign-out URLs, character by character.
+ *
+ * It is on the host of the user pool's domain, where the authorization endpoint is, too.
+ */
+export function cognitoSignOutUrl(authorizationEndpoint: string, clientId: string, returnUrl: string): string {
+  const url = new URL("/logout", authorizationEndpoint);
+  url.searchParams.set("client_id", clientId);
+  url.searchParams.set("logout_uri", returnUrl);
+  return url.toString();
+}

@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { endSessionUrl, isRefused, onceAtATime, RefreshFailed, tokensAfterRefresh } from "../src/lib/oidcSession.ts";
+import { cognitoSignOutUrl, endSessionUrl, isCognitoIssuer, isRefused, onceAtATime, RefreshFailed, tokensAfterRefresh } from "../src/lib/oidcSession.ts";
 
 const CURRENT = { idToken: "id-1", accessToken: "access-1", refreshToken: "refresh-1" };
 
@@ -60,4 +60,17 @@ test("the sign-out URL names the client and where to come back to", () => {
 test("the token is left out of the sign-out URL when withheld", () => {
   const url = new URL(endSessionUrl("https://id.example/logout", "kattle", "https://kattle.example", null));
   assert.equal(url.searchParams.has("id_token_hint"), false);
+});
+
+test("Cognito's sign-out URL is on the pool's domain and has Cognito's own parameters", () => {
+  const url = new URL(cognitoSignOutUrl("https://pool.auth.eu-west-1.amazoncognito.com/oauth2/authorize", "kattle", "https://kattle.example"));
+  assert.equal(url.origin + url.pathname, "https://pool.auth.eu-west-1.amazoncognito.com/logout");
+  assert.deepEqual(Object.fromEntries(url.searchParams), { client_id: "kattle", logout_uri: "https://kattle.example" });
+});
+
+test("only a user pool is Cognito", () => {
+  assert.equal(isCognitoIssuer("https://cognito-idp.eu-west-1.amazonaws.com/eu-west-1_Pool"), true);
+  for (const issuer of [undefined, "", "https://id.example", "https://cognito-idp.eu-west-1.amazonaws.com.example/p"]) {
+    assert.equal(isCognitoIssuer(issuer), false);
+  }
 });

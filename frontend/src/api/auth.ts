@@ -164,9 +164,9 @@ export async function refreshTokens(
       message?: string;
       __type?: string;
     };
-    throw new Error(
-      error.message || `Token refresh failed: ${response.status}`,
-    );
+    // Modified by cloudsnacks (FORK_PATCHES.md): Cognito answers 400 to too many requests as well,
+    // which says nothing about the session.
+    throw new RefreshFailed(error.__type?.endsWith("TooManyRequestsException") ? 429 : response.status);
   }
 
   return response.json() as Promise<CognitoAuthResult>;
