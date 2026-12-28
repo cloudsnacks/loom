@@ -27,7 +27,9 @@ import { listConnectors, setUserApiKey, deleteUserApiKey } from "@/api/mcp";
 import { sendElicitationResponse, type StreamSegment } from "@/hooks/useInvoke";
 import { groupModels } from "@/lib/models";
 import { GuardrailNotice } from "@/components/GuardrailControls";
+import { LimitReachedNotice } from "@/components/RunLimitNotice";
 import { guardrailRefKey, guardrailRefLabel, guardrailSummariesFromDetails, invokableGuardrails } from "@/lib/guardrails";
+import { sumUsage, totalTokens as turnTokens, usageTooltip } from "@/lib/tokenUsage";
 import type { SessionResponse, AuthorizerCredential, ModelOption, ConnectorInfo, SSESessionStart, SSESessionEnd, GuardrailConfig, GuardrailDetails, GuardrailRef } from "@/api/types";
 
 const NEW_SESSION = "__new__";
@@ -153,6 +155,9 @@ function LiveTurnBody({ agentId, segments, isStreaming }: { agentId: number; seg
     } else if (seg.type === "guardrail") {
       flushTools();
       blocks.push(<GuardrailNotice key={`guardrail-${i}`} event={seg.data} />);
+    } else if (seg.type === "limit_reached") {
+      flushTools();
+      blocks.push(<LimitReachedNotice key={`limit-${i}`} event={seg.data} limits={seg.limits} />);
     } else {
       flushTools();
       blocks.push(<MarkdownBlock key={i} text={seg.content} />);
@@ -617,9 +622,9 @@ export function InvokePanel({
   const hasLiveTurn = Boolean(sessionStart);
   const hasTranscript = historicalInvocations.length > 0 || hasLiveTurn;
 
-  const histTokens = historicalInvocations.reduce((sum, inv) => sum + (inv.input_tokens ?? 0) + (inv.output_tokens ?? 0), 0);
-  const liveTokens = (sessionEnd?.input_tokens ?? 0) + (sessionEnd?.output_tokens ?? 0);
-  const totalTokens = histTokens + liveTokens;
+  const sessionUsage = sumUsage([...historicalInvocations, sessionEnd]);
+  const totalTokens = turnTokens(sessionUsage);
+  const cachedTokens = sessionUsage.cache_read_input_tokens;
   const histCost = historicalInvocations.reduce((sum, inv) => sum + (inv.estimated_cost ?? 0), 0);
   const totalCost = histCost + (sessionEnd?.estimated_cost ?? 0);
   const totalTurns = historicalInvocations.length + (hasLiveTurn ? 1 : 0);
@@ -646,13 +651,15 @@ export function InvokePanel({
               </button>
             </div>
             <div className="h-3 w-px bg-border" />
-            {[
+            {([
               ["Turns", String(totalTurns)],
-              ["Tokens", totalTokens > 0 ? totalTokens.toLocaleString() : "—"],
+              ["Tokens", totalTokens > 0 ? totalTokens.toLocaleString() : "—", usageTooltip(sessionUsage)],
+              ...(cachedTokens > 0 ? [["Cached", cachedTokens.toLocaleString(), "Input tokens read from the prompt cache"]] : []),
+              ...(sessionUsage.model_calls > 0 ? [["Model calls", String(sessionUsage.model_calls)]] : []),
               ["Latency", formatLatencyMs(lastLatencyMs)],
               ["Est. cost", formatCost(totalCost)],
-            ].map(([label, value]) => (
-              <div key={label} className="flex items-baseline gap-1.5">
+            ] as [string, string, string?][]).map(([label, value, title]) => (
+              <div key={label} className="flex items-baseline gap-1.5" title={title}>
                 <span className="font-mono text-[9.5px] tracking-wide text-muted-foreground uppercase">{label}</span>
                 <span className="font-mono text-[11.5px] tabular-nums">{value}</span>
               </div>
@@ -710,6 +717,20 @@ export function InvokePanel({
                 </div>
               )}
             </>
+          )}
+
+          {sessionStart?.usage_warnings && sessionStart.usage_warnings.length > 0 && (
+            <div className="rounded-md border border-amber-500/30 bg-amber-500/[0.08] p-3 text-sm text-amber-800 dark:text-amber-200">
+              <div className="flex items-center gap-2 font-medium">
+                <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                <span>Usage Limit Warning</span>
+              </div>
+              <ul className="mt-1.5 list-disc list-inside text-xs space-y-0.5">
+                {sessionStart.usage_warnings.map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+            </div>
           )}
 
           {error && (

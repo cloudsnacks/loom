@@ -58,6 +58,8 @@ class Agent(Base):
     allowed_model_ids = Column(Text, nullable=True)  # JSON array of allowed model IDs
     harness_id = Column(String, nullable=True)  # Harness ID for managed agent deployments
     code_interpreter_id = Column(String, nullable=True)
+    # The agent's own AgentCore Browser resource (issue #97).
+    browser_id = Column(String, nullable=True)
     vpc_subnet_ids = Column(Text, nullable=True)      # kept for migration; resolved via vpc_config_id at deploy time
     vpc_security_group_ids = Column(Text, nullable=True)  # kept for migration; resolved via vpc_config_id at deploy time
     vpc_config_id = Column(Integer, ForeignKey("vpc_configs.id"), nullable=True)
@@ -135,6 +137,31 @@ class Agent(Base):
             return json.loads(self.allowed_model_ids)
         except json.JSONDecodeError:
             return []
+
+    @property
+    def usage_tracked(self) -> bool:
+        """Whether this agent reports its own token usage (issue #94).
+
+        Managed agents report it in the harness stream, and agents Loom
+        deploys from its Strands and ADK templates report it themselves.
+        A registered agent runs code Loom didn't build, so its usage is only
+        estimated, and usage limits don't apply to it.
+        """
+        if self.source == "harness":
+            return True
+        return self.source == "deploy" and self.agent_framework in ("strands", "adk")
+
+    def get_default_model_id(self) -> str | None:
+        """The model_id in the agent's AGENT_CONFIG_JSON config entry, if any."""
+        for entry in self.config_entries or []:
+            if entry.key != "AGENT_CONFIG_JSON" or not entry.value:
+                continue
+            try:
+                model_id = json.loads(entry.value).get("model_id")
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                return None
+            return model_id if isinstance(model_id, str) and model_id else None
+        return None
 
     def set_allowed_model_ids(self, model_ids: list[str]) -> None:
         """Serialize allowed_model_ids to JSON text."""
@@ -226,6 +253,8 @@ class Agent(Base):
             "allowed_model_ids": self.get_allowed_model_ids(),
             "harness_id": self.harness_id,
             "code_interpreter_id": self.code_interpreter_id,
+            "browser_id": self.browser_id,
             "vpc_config_id": self.vpc_config_id,
             "status_reason": self.status_reason,
+            "usage_tracked": self.usage_tracked,
         }

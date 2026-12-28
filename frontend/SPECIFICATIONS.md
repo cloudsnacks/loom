@@ -101,7 +101,7 @@ frontend/
 │   │   ├── MemoryManagementPage.tsx # Memory persona: memory resource management
 │   │   ├── TaggingPage.tsx         # Tagging persona: tag policy + tag profile CRUD
 │   │   ├── SettingsPage.tsx        # Settings persona: display preferences + cost estimation settings
-│   │   ├── CostDashboardPage.tsx  # Cost dashboard with time-range selector and per-agent breakdown
+│   │   ├── CostDashboardPage.tsx  # Cost dashboard with time-range selector, per-agent table and the cost breakdown
 │   │   ├── AdminDashboardPage.tsx # Admin-only dashboard: summary cards, charts, Sessions/Logins/Actions/Page Views tabs
 │   │   ├── SessionDetailPage.tsx  # Session metadata, invocations, tabbed Logs/Traces view
 │   │   └── InvocationDetailPage.tsx  # Invocation details, cost breakdown, Traces tab
@@ -221,7 +221,7 @@ Catalog  >  [Agent Name]  >  [Session ID]
 Redesigned in issue #37 around the shared card grammar (header · cost hero · 2-col definition grid · footer) used across all listing pages — see [Page Modernization](#page-modernization--shared-components-issue-37). Each card displays:
 - Header: mono agent name (or runtime ID fallback), `RegistryStatusBadge`, active-session-count pill (when > 0), and hover-reveal Edit/Delete icon buttons
 - `StatusPill` (dot + mono-caps text) for non-`READY` lifecycle status, using the shared semantic dot vocabulary (success/warning/destructive/neutral) rather than a solid-fill badge
-- Progressive deployment status phases (shown while transitional, with a spinner and elapsed timer): `initializing`, `creating_credentials` (Creating credential provider), `creating_role` (Creating IAM role), `building_artifact` (Building artifact), `creating_ci_resource` (Building artifact & creating Code Interpreter), `deploying` (Deploying runtime / Creating harness), then "Completing deployment" / "Finalizing endpoint". `DEPLOY_IN_PROGRESS` set drives which `deployment_status` values count as transitional.
+- Progressive deployment status phases (shown while transitional, with a spinner and elapsed timer): `initializing`, `creating_credentials` (Creating credential provider), `creating_role` (Creating IAM role), `building_artifact` (Building artifact), `creating_ci_resource` (Building artifact & creating Code Interpreter), `creating_browser` (Creating browser), `deploying` (Deploying runtime / Creating harness), then "Completing deployment" / "Finalizing endpoint". `DEPLOY_IN_PROGRESS` set drives which `deployment_status` values count as transitional.
 - Cost hero: est. cost/run in large tabular-nums mono, with a share-of-highest-shown-cost percentage and thin progress bar (`maxCost` prop, computed per listing page across its currently-shown agents)
 - 2-col definition grid (9.5px uppercase mono labels): Runtime (+ framework, e.g. "Custom · Strands"), Network (+ region), Memory, and a fourth field that resolves to MCP servers, Authorizer, or A2A agents depending on what the agent uses
 - Footer (pinned via `mt-auto` for equal-height grid rows): registered timestamp, tag/label count, and a "Details" link
@@ -271,10 +271,10 @@ A 5-step wizard with a left rail (step number/checkmark, label, and a one-line m
 - **Step 1 — Runtime**: Deployment type as two description-cards ("Custom agent" vs. "Managed agent" / AgentCore Harness). Framework (custom only) as a segmented control: "Strands Agents" (default) or "Google ADK"; hidden for managed agents.
 - **Step 2 — Prompt & models**: Name (locked after deploy, 2-col grid with Description) and a System Prompt editor styled as a code surface — line-number gutter kept in sync with the textarea's scroll position, non-wrapping (`wrap="off"`/`whitespace-pre`, so logical and visual lines always match 1:1 and the gutter never drifts out of alignment), fixed height with internal scrolling (`field-sizing: fixed` forced via `!important` to override the shared `Textarea` component's default content-based auto-grow) capped at a larger height when "expand" is toggled, and a live chars/`~tokens` (chars/4 estimate) counter. Below a divider: a Bedrock/LiteLLM segmented provider toggle, provider-specific base URL/API key inputs when required, a "Default model" field (labeled dropdown via `SearchableSelect`, options from `sortedProviderModels` — the provider's models run through `groupModels()`/`sortModelsByRecency()`), and — once a default model is picked — an "Allowed at runtime" section: a filterable (`modelFilter`), vendor-grouped chip grid (one row per `group`, each chip toggles membership in `selectedAllowedModelIds`; the default model's chip is pinned, labeled, and non-removable). Embedding models (`isEmbeddingModel()`, matched by `/embed/i` on model_id/display_name) are excluded from the grid with a count note; vendor groups with zero selections collapse into a single "N models, 0 selected" summary row behind a "Show" link unless the filter is active. Chip labels strip the redundant "Claude " prefix (`chipLabel()`). Managed-agent-only "Managed agent parameters" (max iterations/tokens, human-confirmation toggle + policy textarea) sit at the bottom of this step.
 - **Step 3 — Access**: Network as two radio-cards (Public/VPC; VPC reveals a `SearchableSelect` for VPC config and a collapsible read-only details panel). Execution role via `SearchableSelect`, with the role's first 3 IAM actions shown as always-visible chips plus a "+N · view policy" toggle that expands the full `PolicyViewer`. Inbound authorizer via `SearchableSelect` with its detail panel (type, pool, truncated client IDs, discovery URL with a copy button, audience/scopes) rendered directly attached to the select (flattened bottom border via `SearchableSelect`'s `triggerClassName` prop) rather than as a separate disclosure.
-- **Step 4 — Tools & memory**: Ordered to match per-turn usage — Skills (registry:read only; checklist with name/description/version columns) → Connected tools (MCP servers and A2A agents merged into one checklist with a MCP/A2A type badge, host, and OAuth2/M2M badge; A2A entries only appear for custom agents) → Code interpreter (switch; enabling reveals network mode, region, and CI execution role selects) → Memory (toggle chips).
+- **Step 4 — Tools & memory**: Ordered to match per-turn usage — Skills (registry:read only; checklist with name/description/version columns) → Connected tools (MCP servers and A2A agents merged into one checklist with a MCP/A2A type badge, host, and OAuth2/M2M badge; A2A entries only appear for custom agents) → Code interpreter (switch; enabling reveals network mode, region, and CI execution role selects) → Browser (switch with a prompt-injection warning; enabling reveals a network select, Public internet or the agent's VPC, where VPC is disabled unless the agent itself deploys into a VPC; issue #97) → Memory (toggle chips). The browser setting is sent as `browser_enabled`/`browser_network_mode`, shown in the review summary, and round-trips through the agent manifest as `browser: {enabled, network_mode}` (`lib/browser.ts`).
 - **Step 5 — Lifecycle & tags**: Idle timeout / max lifetime inputs pre-filled with the real default values (not placeholder text) plus a humanized suffix ("sec · 5 min") and quick preset chips (5m/15m/1h and 1h/4h/8h respectively). `ResourceTagFields` renders the tag profile select with the resolved tags as an attached key/value table (not floating badges).
 - **Review & deploy** (shared with the import path): two-column layout — a bordered rows card (Runtime, Prompt & models, Access, Tools & memory, Lifecycle & tags; each row shows real resolved values, not a one-line summary, with an "Edit" link that jumps back to the corresponding step) and a side panel with deploy-impact notes, Back + Deploy/Update buttons, and an "Export manifest" link that downloads the same JSON object the deploy/update request would send (`buildManifestJson()`, shared with the JSON panel's Export action).
-- **JSON Import/Export**: via the shared `JsonConfigSection` component (`applyManifestJson`/`buildManifestJson`). Import maps `name`, `description`, `persona` (→ agent description), `model`, `provider` (flat string or `{id, base_url, api_key}` object), `role`, `vpc` (`{mode, config}`), `authorizer`, `tags` (tag profile name), `mcp_servers`/`a2a_agents`/`memories`/`skills` (by name), `code_interpreter`, and managed-agent fields (`max_iterations`, `max_tokens`, `human_confirmation`, `confirmation_policy`). A manifest handed in from the chooser's import path is applied once reference data has loaded, then the wizard jumps to the review step; parse failures are surfaced via a toast. Export serializes current form state using human-readable identifiers; empty/default fields are omitted.
+- **JSON Import/Export**: via the shared `JsonConfigSection` component (`applyManifestJson`/`buildManifestJson`). Import maps `name`, `description`, `persona` (→ agent description), `model`, `provider` (flat string or `{id, base_url, api_key}` object), `role`, `vpc` (`{mode, config}`), `authorizer`, `tags` (tag profile name), `mcp_servers`/`a2a_agents`/`memories`/`skills` (by name), `code_interpreter`, `browser` (`{enabled, network_mode}` or a boolean), and managed-agent fields (`max_iterations`, `max_tokens`, `human_confirmation`, `confirmation_policy`, `caller_tools_enabled`). A manifest handed in from the chooser's import path is applied once reference data has loaded, then the wizard jumps to the review step; parse failures are surfaced via a toast. Export serializes current form state using human-readable identifiers; empty/default fields are omitted.
 
 ---
 
@@ -808,6 +808,24 @@ The invoke panel's credential dropdown includes a "Manual token" sentinel value.
 
 - **LatencySummary** renamed to "Invocation Metrics": single-row layout with 7 metrics — Client Invoke, Agent Start, Cold Start, Duration, Input Tokens, Output Tokens, Est. Cost.
 - **InvocationTable**: 3 additional columns — Input Tokens, Output Tokens, Est. Cost with formatting helpers.
+- **Measured usage (issue #94):** `input_tokens` is the uncached input. Prompt-cache reads and writes arrive separately as `cache_read_input_tokens` and `cache_write_input_tokens`, and `usage_source` says whether the counts were measured or estimated.
+  - `lib/tokenUsage.ts` provides `totalTokens()` (all four counts), `tokenBreakdown()` ("20 in · 10 out · 1000 cache read") and `usageSourceLabel()` (MEASURED / PARTLY ESTIMATED / ESTIMATED).
+  - `sumUsage()` totals several invocations, and `usageTooltip()` gives the full breakdown for a hover title.
+  - **Invocation Metrics** (LatencySummary, shown after an invoke): model calls, input, output, cache read, cache write, token source and model cost.
+  - **InvokePanel session header:** the token total includes cache tokens, with the breakdown on hover. "Cached" and "Model calls" appear when they're non-zero.
+  - **InvocationDetailPage:** a second metrics strip shows input (uncached), output, cache read, cache write, model calls and token source. "Model" is the invocation's own `model_id`, shortened by `compactModelId()` (in `lib/models.ts`), which drops the inference-profile prefix and the Bedrock provider, so `us.anthropic.claude-sonnet-5-5` shows as `claude-sonnet-5-5`. On wide screens the other metric columns keep their full width and Model takes the remaining space, wrapping rather than truncating; full values show on hover. The Cost card labels its two sources separately with `costProvenanceLabel()`, for example `TOKENS MEASURED · RUNTIME ESTIMATED`. Runtime is `ACTUAL` once `cost_source` is `usage_logs`. The Prompt card's token badge appears only for estimated usage, the one case where the count is the prompt alone.
+  - **InvocationTable:** the Tokens cell adds a cache line when there are cache tokens, plus the token source.
+  - **SessionDetailPage:** session totals use the full breakdown and add "Model calls". Each turn shows its breakdown.
+  - **CostDashboardPage:** the Model tokens cell adds the cache read and write totals (`total_cache_read_input_tokens`, `total_cache_write_input_tokens`, also on `AgentResponse.cost_summary`).
+- **Prompt caching toggle (issue #94):** the registration form's Tools step shows a "Prompt caching" toggle with a 5-minute or 1-hour TTL. It appears only for custom agents on the `bedrock` provider and sends `prompt_cache: {enabled, ttl}`. For managed agents on `bedrock` the same spot shows a read-only "automatic" note instead, since the AgentCore harness caches by itself, and the review step shows `cache auto`. The same block goes into the manifest, and an edit or import prefills it.
+- **Run limits (issue #97):** the Tools step has a "Run limits" section for both agent types: max iterations, timeout (seconds) and max output tokens.
+  - Blank inputs show the default from `GET /api/agents/defaults` (`run_limits`) as the placeholder and aren't sent.
+  - Filled values go out as `run_limits`. `lib/runLimits.ts` validates them against the backend's bounds, and an invalid value blocks the step.
+  - Managed agents also get an "Allowed tools" field (comma-separated `@builtin`, `@<server>`, `@<server>/<tool>` or tool names; blank = all tools), sent as `allowed_tools`. The managed-parameters "Max Iterations" field moved here, and "Max tokens per model call" stays where it was.
+  - Managed agents also get a "Caller-defined tools" switch, sent as `caller_tools_enabled` (issue #97). It lets the calling application add its own inline functions to a run through the invoke API. The review step shows `caller tools on|off`, the manifest carries `caller_tools_enabled: true` when it's on, and an edit or import prefills it. The chat UI doesn't send caller tools; a session waiting for caller tool results returns 409 to a new prompt.
+  - The review step shows a Run limits row. The manifest carries `run_limits` and `allowed_tools`, and an edit or import prefills both. The older manifest `max_iterations` is still read. The automatic `user_confirmation` entry isn't shown in the editable list.
+  - The agent detail page shows "Run limits" (from `AgentResponse.run_limits`) and, for managed agents, "Tools" (`allowed_tools`, or "all allowed").
+  - A `limit_reached` SSE event becomes a `limit_reached` stream segment, rendered as `LimitReachedNotice` (`components/RunLimitNotice.tsx`) in InvokePanel and ChatPage, live and in history. The notice includes the limit's value from `session_start.run_limits`.
 - **AgentCard**: cost rendered as the card's hero metric (see [AgentCard](#agentcard), issue #37) rather than a small badge; shown only when `total_estimated_cost > 0`.
 - **Agent table view**: Includes an Estimated Cost column (12%) showing the agent's total estimated cost from `cost_summary.total_cost`. Formatted as `~N.NNNNNN` for costs below $0.01 or `~N.NNNN` otherwise. Shows `—` (U+2014) when no cost data is available.
 - **Memory table view**: Includes an Estimated Cost column (12%) showing `cost_summary.total_memory_estimated_cost`. Same formatting as agent cost column.
@@ -822,6 +840,14 @@ The invoke panel's credential dropdown includes a "Manual token" sentinel value.
 **Purpose:** Platform usage analytics (login/action/page-view tracking, Sessions/Actions/Page Views tabs, labeled "User Activity") and, since issue #20, cost data ([see below](#costs-analytics-tab)) — rendered as two top-level tabs, "User Activity" and "Costs", within `AdminDashboardPage.tsx`. Sidebar label is "Analytics" (renamed from "Admin"/"Admin Dashboard" once the persona grew to cover both usage audit and cost data).
 
 **Sidebar visibility gate:** `admin:read || costs:read || costs:write` — any of the three grants entry to the Analytics persona. Within the page, the "User Activity" tab renders only when `canViewSessions` (`admin:read`) is true, and the "Costs" tab renders only when `canViewCosts` (`costs:read`) is true. When both are true, both tabs render inside a shadcn `Tabs` (default tab: User Activity); when only one is true, that content renders directly with no tab strip — so a caller with only `costs:read` sees just the Costs content, not an empty analytics shell, and vice versa. See [3. Application Shell](#3-application-shell) for the full scope-gate rationale.
+
+### Cost Breakdown (issue #21)
+
+- **`CostBreakdownCard`** sits below "Spend by agent" on `CostDashboardPage`. A segmented control picks the dimension (Agent, User, IdP group, Agent group, Day), and four `MultiSelect` filters (Agents, Users, IdP groups, Agent groups, choices from the response's `facets`) combine with the dashboard's time range. The table shows invokes, tokens (in, out, cached), model, runtime and memory cost, per-invoke and total, plus a Total row for the filtered set. "Unattributed", "Untagged" and "Other groups" rows are italic. For IdP groups a note explains that rows can add up to more than the total. "Export CSV" downloads the rows as shown (values that look like spreadsheet formulas are prefixed with `'`).
+- The dimension and filters persist to `localStorage` (`loom:costBreakdown`); the agent filter is stored as IDs, and choices no longer offered are pruned when a response arrives. The dashboard's `groupRestriction` (view-as) holds the breakdown to that agent group and hides the Agent groups filter.
+- The card loads after the dashboard data (which refreshes idle costs) and reloads whenever it does.
+- **`MyUsagePanel`**: on `ChatPage`, a chart icon in the user footer opens "My usage" in the side-panel slot "My Memory" uses (one at a time): estimated spend for 7, 30 or 90 days, by agent or by day, from the same endpoint (`scope: "self"`). In view-as mode it filters to the viewed user.
+- Helpers (query building, filter parsing and pruning, CSV, `formatCost`/`formatTokens`) live in `lib/costBreakdown.ts`, tested in `tests/costBreakdown.test.ts`.
 
 ### Costs (Analytics Tab)
 
@@ -1025,7 +1051,7 @@ The `StreamSegment` union type includes these variants with typed data payloads.
 
 ### 15.2 Approval Dialog (`ApprovalDialog.tsx`)
 
-- `ApprovalRequestBubble`: Displays tool name, input summary, policy name, countdown timer, Approve/Reject buttons. Supports `resolved` prop for post-stream re-rendering.
+- `ApprovalRequestBubble`: Displays tool name, policy name, countdown timer, Approve/Reject buttons, and the whole tool input in a scrollable block (`ToolInput`) with its size. When `tool_input_truncated` is set, **Approve** is disabled and a notice from `truncationNotice()` (`lib/approvals.ts`) says why: the input is over the 32 KB review limit, or the agent predates size reporting and needs a redeploy. Supports `resolved` prop for post-stream re-rendering.
 - `notify_only` mode renders as an informational blue bubble without action buttons.
 - Buttons are disabled after interaction to prevent double-submission.
 
@@ -1116,6 +1142,7 @@ The Settings page's "Enabled Models" section (§ 9) is split into a Bedrock bloc
 
 ---
 
+
 ## 18. Bedrock Model Catalog UI (issue #64)
 
 Backend design (dual-endpoint model invocation, curated-catalog-driven `models.json` refresh, deprecated-model grandfathering) is documented in [`backend/SPECIFICATIONS.md` § 37](../backend/SPECIFICATIONS.md) (Phase 37 and its follow-up). This section covers the frontend surface.
@@ -1195,7 +1222,36 @@ The Settings card's strings are under `settings.guardrails.*` in `i18n/locales/e
 
 ---
 
-## 20. Future Work
+## 20. Usage Limits
+### 20.1 Usage Limits Administration (`UsageLimitsPanel.tsx`)
+A new tab in the Security Admin page (`SecurityAdminPage.tsx`), following the same structure as `ApprovalPolicyPanel.tsx`:
+
+- Table view listing each limit's scope ("Applies To"), target ("Model Scope"), current usage (`current_usage`, computed live by the API) against threshold, enforcement action, and enabled state, using the existing `StatusPill` component for the enforcement and enabled columns.
+- Inline create/edit form, matching the existing panel's layout: two-step scope selector (type + value), two-step target selector (type + value, value field conditional on target type), and selects for measure/window/enforcement (warn, throttle, block). For throttle, the form adds "Calls Allowed" (a whole number from 1 to 1,000,000, checked before saving) and "Per" (minute or hour), with a note that calls past the rate get 429 and WebSocket invocations are refused while the throttle applies. The payload sends `max_calls` and `per` only for throttle, and the table shows a throttle as `throttle · <calls>/<per>`.
+- The name is read-only when editing (a limit can't be renamed; delete it and create a new one). The threshold must be greater than 0 and at most 10^12, checked before saving, same as the API.
+- Help text says limits apply only to agents that report their token usage, and that token limits count cached tokens.
+- No user/group autocomplete picker exists elsewhere in the app for this kind of field, so scope/target values are plain text inputs, consistent with the rest of the admin UI rather than introducing a new input pattern.
+
+### 20.2 API Client (`api/usage_limits.ts`)
+Standard CRUD wrapper over `apiFetch`, matching `api/approvals.ts`'s structure: `listUsageLimits`, `getUsageLimit`, `createUsageLimit`, `updateUsageLimit`, `deleteUsageLimit`.
+
+### 20.3 Types
+`UsageLimit` added to `api/types.ts`, with `scope`/`target` typed as discriminated unions rather than loose `Record<string, unknown>`, so the panel component gets exhaustiveness checking on scope/target type branches.
+
+### 20.4 Agents Without Usage Tracking
+
+`AgentResponse.usage_tracked` is false for agents that don't report their own token usage (registered agents; see backend §17.3). The catalog marks them with `UsageNotTrackedPill` ("Usage not tracked", with a tooltip explaining that usage limits don't apply) on the agent card and in the table view's type column.
+
+### 20.5 Usage Warnings UI Display
+
+The backend emits `usage_warnings` on the `session_start` SSE/WebSocket event when a `warn`-tier limit is exceeded (see backend §17.2). Both the Chat UI (`ChatPage.tsx`) and the test playground (`InvokePanel.tsx`) read this field:
+- **ChatPage:** Renders an amber alert banner at the top of the conversation view displaying all active warning messages with a dismiss action, and additionally surfaces a notification toast via `toast.warning()`.
+- **InvokePanel:** Renders a warning alert card above the prompt composer displaying the exceeded usage limit details.
+- Over WebSocket the backend sends one `session_start` frame carrying `usage_warnings`, so the warnings aren't overwritten by a second frame.
+
+---
+
+## 21. Future Work
 
 - **VPC network mode** support
 - **Operate Tab** — aggregate dashboard with summary cards, per-agent latency charts

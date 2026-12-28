@@ -5,6 +5,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Optional
 
+from src.integrations.run_limits import RunLimitsConfig, parse_run_limits
+
 
 @dataclass
 class AuthConfig:
@@ -70,6 +72,20 @@ class CodeInterpreterConfig:
 
 
 @dataclass
+class BrowserConfig:
+    """Configuration for the AgentCore Browser integration.
+
+    ``identifier`` is the agent's own browser resource, which Loom creates at
+    deploy time; empty means the AWS-managed ``aws.browser.v1``.
+    """
+
+    enabled: bool = False
+    region: str = ""
+    identifier: str = ""
+    session_timeout_seconds: int = 0
+
+
+@dataclass
 class IntegrationsConfig:
     """Configuration for all integrations."""
 
@@ -77,6 +93,7 @@ class IntegrationsConfig:
     a2a_agents: list[A2AAgentConfig] = field(default_factory=list)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     code_interpreter: CodeInterpreterConfig = field(default_factory=CodeInterpreterConfig)
+    browser: BrowserConfig = field(default_factory=BrowserConfig)
 
 
 @dataclass
@@ -115,6 +132,34 @@ class GuardrailConfig:
 
 
 @dataclass
+class PromptCacheConfig:
+    """Bedrock prompt caching (issue #94): cache points on the system prompt,
+    tools and conversation, so each model call re-reads that prefix from the
+    cache instead of paying full input price for it. Claude models only;
+    others run uncached."""
+
+    ttl: str = "5m"
+
+
+PROMPT_CACHE_TTLS = ("5m", "1h")
+
+
+def _parse_prompt_cache(data: Optional[dict]) -> Optional[PromptCacheConfig]:
+    """Parse the optional ``prompt_cache`` block. Absent, null or disabled
+    means no caching; a malformed block raises, like the guardrail block."""
+    if not data:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError("'prompt_cache' must be an object")
+    if not data.get("enabled"):
+        return None
+    ttl = str(data.get("ttl") or "5m")
+    if ttl not in PROMPT_CACHE_TTLS:
+        raise ValueError(f"Unsupported prompt_cache ttl: '{ttl}'")
+    return PromptCacheConfig(ttl=ttl)
+
+
+@dataclass
 class AgentConfig:
     """Top-level agent configuration."""
 
@@ -126,6 +171,9 @@ class AgentConfig:
     api_key_secret_arn: str = ""
     integrations: IntegrationsConfig = field(default_factory=IntegrationsConfig)
     guardrail: Optional[GuardrailConfig] = None
+    prompt_cache: Optional[PromptCacheConfig] = None
+    # Per-run ceilings (issue #97); None when the config predates them.
+    run_limits: Optional[RunLimitsConfig] = None
 
 
 _GUARDRAIL_MODES = ("enforce", "monitor")
@@ -219,11 +267,19 @@ def _parse_a2a_agents(data: list[dict]) -> list[A2AAgentConfig]:
     return agents
 
 
+def _positive_int(value: object) -> int:
+    """``value`` as a positive int, or 0 when it isn't one."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return 0
+    return value
+
+
 def _parse_integrations(data: Optional[dict]) -> IntegrationsConfig:
     """Parse integrations configuration from a dictionary."""
     if data is None:
         return IntegrationsConfig()
     ci_data = data.get("code_interpreter", {})
+    browser_data = data.get("browser") or {}
     return IntegrationsConfig(
         mcp_servers=_parse_mcp_servers(data.get("mcp_servers", [])),
         a2a_agents=_parse_a2a_agents(data.get("a2a_agents", [])),
@@ -242,6 +298,12 @@ def _parse_integrations(data: Optional[dict]) -> IntegrationsConfig:
             enabled=ci_data.get("enabled", False),
             region=ci_data.get("region", ""),
             identifier=ci_data.get("identifier", ""),
+        ),
+        browser=BrowserConfig(
+            enabled=bool(browser_data.get("enabled", False)),
+            region=browser_data.get("region", "") or "",
+            identifier=browser_data.get("identifier", "") or "",
+            session_timeout_seconds=_positive_int(browser_data.get("session_timeout_seconds")),
         ),
     )
 
@@ -272,6 +334,8 @@ def _parse_config(data: dict) -> AgentConfig:
         api_key_secret_arn=data.get("api_key_secret_arn", ""),
         integrations=_parse_integrations(data.get("integrations")),
         guardrail=_parse_guardrail(data.get("guardrail")),
+        prompt_cache=_parse_prompt_cache(data.get("prompt_cache")),
+        run_limits=parse_run_limits(data.get("run_limits")),
     )
 
 

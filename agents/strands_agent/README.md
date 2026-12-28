@@ -22,6 +22,10 @@ strands_agent/
 │   │   ├── __init__.py
 │   │   ├── mcp_client.py   # MCP tool client vending
 │   │   ├── a2a_client.py   # A2A agent client vending
+│   │   ├── approval.py     # Human-in-the-loop approval hook
+│   │   ├── tool_input_display.py # Formats a gated call's input for the reviewer (32 KB limit)
+│   │   ├── browser.py           # AgentCore Browser tools
+│   │   ├── code_interpreter.py  # AgentCore Code Interpreter tools
 │   │   └── memory.py       # AgentCore Memory hooks
 │   └── telemetry.py        # OTEL instrumentation setup
 ├── tests/
@@ -90,6 +94,12 @@ The agent reads configuration from one of two sources (checked in order):
       "enabled": true,
       "region": "us-west-2",
       "identifier": ""
+    },
+    "browser": {
+      "enabled": true,
+      "region": "us-east-1",
+      "identifier": "loom_br_my_agent_EXAMPLE",
+      "network_mode": "PUBLIC"
     }
   }
 }
@@ -199,6 +209,32 @@ Agent-to-agent (A2A) communication uses the Strands SDK `A2AAgent` class. Each e
 
 **Authentication flow:** The `_OAuth2Auth` httpx handler (shared with MCP clients) exchanges the ephemeral container workload token for a downstream OAuth2 access token via the AgentCore Identity service credential provider.
 
+### Browser
+
+When enabled (`integrations.browser`), the agent can open and read web pages in a remote AgentCore Browser session (issue #97). The browser runs in AWS, not in the agent's container.
+
+**Configuration fields** (the backend writes them at deploy time):
+- `enabled` (bool) — Toggle the integration on/off.
+- `identifier` (string) — The agent's own browser resource, which the backend creates at deploy time and deletes with the agent. Empty uses the AWS-managed `aws.browser.v1`.
+- `region` (string, optional) — Defaults to the agent's region.
+- `session_timeout_seconds` (int, optional) — Upper bound on a session the agent fails to stop. Default 900.
+
+**Tools** (`src/integrations/browser.py`): `browser_navigate(url)`, `browser_get_text(selector="")`, `browser_click(selector)`, `browser_type(selector, text, submit=False)` and `browser_screenshot()`. The ADK agent has the same names and parameters, and a test checks that the two modules' session code is identical.
+
+**How it works:**
+1. The tools use `bedrock_agentcore`'s `BrowserClient` to start and stop sessions and to sign the WebSocket, and drive the page with a small Chrome DevTools Protocol client over `websockets`. Both packages are already dependencies of `bedrock-agentcore`, so the browser adds none. `strands-agents-tools` is deprecated (#137) and isn't used.
+2. A session starts on the first browser call of an invocation, and the handler stops it when the invocation ends (`release_browser_sessions`). AgentCore's own `close` action doesn't stop a session, so the agent stops what it starts. A run that pauses for a tool approval keeps its session, so the page is still open when the approved call resumes.
+3. Pages don't carry over between invocations. The first browser call of a later invocation tells the model it has a new session. A session that drops mid-invocation is replaced once, with a note that the page is gone.
+4. Screenshots go back to the model as PNG images, not file paths.
+
+**Limits:** only `http://` and `https://` URLs can be opened. Page text is capped at 20,000 characters per call. Selectors and typed text reach the page as JSON string literals, never as script source.
+
+**Approval policies:** a rule naming `browser` gates all five tools; a rule can also name one, such as `browser_type`.
+
+**IAM permissions:** the agent role needs browser session actions on its own browser. `shared/iac/role.yaml` grants them when deployed with `pEnableBrowser=true` (`P_ENABLE_BROWSER` in `shared/etc/environment.sh`), scoped to `browser-custom/loom_br_<agent>_*`.
+
+**Security:** a web page can contain text written to steer the agent, and the browser gives the agent a way to send data to any site it can reach. Turn the browser on only for agents that need it. In VPC mode the browser runs in the agent's subnets and security groups and can reach whatever they can, including internal endpoints.
+
 ### AgentCore Memory
 
 When enabled, the agent uses the `MemoryHook` (a Strands `HookProvider`) to load and save conversational context via AgentCore Memory. The memory store must be pre-provisioned and its ID provided via `MEMORY_STORE_ID`.
@@ -221,10 +257,15 @@ When enabled, the agent gains access to a sandboxed Code Interpreter tool powere
 - `identifier` (string, optional) — Custom code interpreter identifier. When set, the agent uses the specified customer-owned Code Interpreter resource instead of the default system interpreter (`aws.codeinterpreter.v1`). The backend populates this automatically when a custom CI resource is created during deployment.
 
 **How it works:**
-1. The `AgentCoreCodeInterpreter` tool from `strands-agents-tools` is registered in the agent's tool list.
-2. The agent can invoke the tool to execute code, read/write files, and run shell commands within the sandbox.
-3. Sessions are managed automatically — no manual lifecycle management required.
-4. Code execution failures (syntax errors, exceptions) are returned as structured errors without crashing the agent.
+1. `src/integrations/code_interpreter.py` registers six tools, built directly on `bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter`: `code_interpreter_execute_code`, `code_interpreter_execute_command`, `code_interpreter_write_files`, `code_interpreter_read_files`, `code_interpreter_list_files` and `code_interpreter_remove_files`. The names, parameters and descriptions match the ADK agent's (a test checks this).
+2. The agent can invoke the tools to execute code, read/write files, and run shell commands within the sandbox.
+3. Sessions are managed automatically. Each container starts one session on first use (or at cold start, via `prewarm()`) and reuses it across invocations, so variables and files persist between turns.
+4. Sessions end after 900 seconds by default. If a call fails because its session has ended, the agent starts a new session, retries the call once, and adds a note to the result telling the model that earlier variables and files are gone.
+5. Code execution failures (syntax errors, exceptions) are returned as structured errors without crashing the agent.
+
+**Approval policies:** a rule naming `code_interpreter` gates all six tools. A rule can also name one operation, such as `code_interpreter_execute_command`.
+
+This module replaces the `AgentCoreCodeInterpreter` tool from `strands-agents-tools`, which Loom no longer depends on. The package's 0.9.0 release removed that tool, and its suggested replacement runs model-written code in the agent's own process rather than an isolated AgentCore session.
 
 **Custom Code Interpreter resource:** When a CI execution role is configured in the deployment form, the backend creates a custom `bedrock-agentcore-control` Code Interpreter resource and stores its ID in `agents.code_interpreter_id`. The resource identifier is then injected into `AGENT_CONFIG_JSON` as `integrations.code_interpreter.identifier` before the runtime is deployed.
 
@@ -261,6 +302,38 @@ The optional top-level `guardrail` config key (absent or `null` = no guardrail) 
 **Events and logs:** every intervention/detection is streamed as `{"guardrail": {"mode", "source", "action", "guardrail_id", "guardrail_version", "policies"}}` (WebSocket: `{"type": "guardrail", "content": {...}}`) and written to stdout as one JSON line with `"loom_event": "guardrail_intervention"`, which Loom queries with CloudWatch Logs Insights. `policies` lists only the policy, type/name and action — the trace `match` field (which holds the original matched text/PII) and regex patterns are always dropped, and prompt/response text is never logged.
 
 **IAM:** the agent execution role needs `bedrock:ApplyGuardrail` on the guardrail ARNs (`arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*` in `shared/iac/role.yaml`). This is required for enforce mode too, not only for the standalone API. The guardrail must be in the same region as the model.
+
+### Token Usage and Prompt Caching
+
+**Usage reporting (issue #94):** each leg of an invocation (a prompt, or an approval or elicitation resume) ends with a stream event Loom sums into the invocation's record:
+
+```json
+{"usage": {"inputTokens": 4, "outputTokens": 70, "cacheReadInputTokens": 6183, "cacheWriteInputTokens": 6254, "modelCalls": 2}}
+```
+
+- The counts come from the newest `AgentInvocation` in `agent.event_loop_metrics` (`src/integrations/usage.py`). Strands starts one per `stream_async` call, so it holds exactly this leg: every model call in the tool loop, with the system prompt, tools and history included.
+- `inputTokens` is the uncached input, as Bedrock Converse reports it. A provider that folds cache tokens into it has them taken back out.
+- A leg that fails still reports the calls it made.
+
+**Prompt caching:** the optional top-level `prompt_cache` config key turns on Bedrock prompt caching. Loom writes it at deploy time, and absent or `null` means off:
+
+```json
+"prompt_cache": {"enabled": true, "ttl": "5m"}
+```
+
+The `BedrockModel` gets `CacheConfig(strategy="auto", ttl=<ttl>, system_prompt_ttl=True, tools_ttl=True)`, which caches the tools, the system prompt and the latest message, so each model call re-reads that prefix at the cache price. `auto` caches only Claude model IDs; other models run uncached. `ttl` is `5m` or `1h`, and any other value fails config loading.
+
+**Run limits (issue #97):** the optional top-level `run_limits` config key holds the owner's ceilings, which Loom writes at deploy time with its defaults filled in:
+
+```json
+"run_limits": {"max_iterations": 75, "timeout_seconds": 3600, "max_output_tokens": null}
+```
+
+- Each invocation's payload may carry `run_limits` with the same fields. Values above the config's ceiling are lowered to it, so a caller that reaches the runtime without Loom can't raise them either. `src/integrations/run_limits.py` does the clamping.
+- `max_iterations` and `max_output_tokens` become `stream_async(limits={"turns", "output_tokens"})`, which Strands checks at turn boundaries. The timeout is a `threading.Timer` that sets `stream_async`'s `cancel_signal`.
+- A run ended by a limit emits `{"limit_reached": {"limit": ..., "stop_reason": ...}}` after the usage event. Stop reasons are `limit_turns`, `limit_output_tokens` and `cancelled`.
+- Limits apply per leg: a prompt, or one approval resume. The WebSocket path applies the configured ceilings, or the payload's `run_limits` when sent.
+- Needs `strands-agents>=1.62.0`.
 
 ### Observability (OTEL)
 

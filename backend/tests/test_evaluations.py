@@ -1257,7 +1257,10 @@ class TestEvaluationTestCases(unittest.TestCase):
         # The agent is invoked in the background now, so a failure there
         # can't 502 the (already-sent) /run response — it just means the run
         # ends up ERROR, readable back via last-run.
-        mock_invoke.side_effect = Exception("runtime unreachable")
+        from botocore.exceptions import ClientError
+        mock_invoke.side_effect = ClientError(
+            {"Error": {"Code": "ResourceNotFoundException", "Message": "runtime unreachable"}}, "InvokeAgentRuntime"
+        )
         created = self._create_test_case()
         resp = self.client.post(f"/api/agents/{self.agent.id}/evaluations/test-cases/{created['id']}/run")
         self.assertEqual(resp.status_code, 200, resp.text)
@@ -1919,13 +1922,17 @@ class TestExecuteRun(unittest.TestCase):
 
     @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_invoke_failure_ends_as_error_without_waiting_for_spans(self, mock_invoke):
-        mock_invoke.side_effect = Exception("runtime unreachable")
+        # Not an AWS error, so its text (which could name an internal host)
+        # is replaced by a reference to the server log.
+        mock_invoke.side_effect = Exception("runtime unreachable at 10.0.3.7")
         from app.routers.evaluations import _execute_run
         _execute_run(self.run.id, self.tc.id, self.agent.id, "s1", "say hi", None, None, ADMIN)
         self.session.expire_all()
         updated = self.session.query(EvaluationRun).filter_by(id=self.run.id).first()
         self.assertEqual(updated.status, "ERROR")
-        self.assertIn("runtime unreachable", updated.get_errors()[0])
+        error = updated.get_errors()[0]
+        self.assertTrue(error.startswith("Failed to invoke agent: internal error (reference "), error)
+        self.assertNotIn("10.0.3.7", error)
 
     @patch("app.routers.evaluations.evals.run_on_demand_evaluation")
     @patch("app.routers.evaluations.evals.wait_for_session_spans")
@@ -1962,6 +1969,127 @@ class TestExecuteRun(unittest.TestCase):
     def test_missing_run_returns_quietly(self):
         from app.routers.evaluations import _execute_run
         _execute_run(999999, self.tc.id, self.agent.id, "s1", None, None, None, ADMIN)  # must not raise
+
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
+    def test_eval_run_blocked_by_usage_limit_fails_as_error(self, mock_invoke):
+        from app.routers.evaluations import _execute_run
+        from app.models.usage_limit import UsageLimit
+        from app.models.session import InvocationSession
+        from app.models.invocation import Invocation
+        # Limits only apply to agents that report their usage.
+        self.agent.source, self.agent.agent_framework = "deploy", "strands"
+        limit = UsageLimit(
+            name="Eval Block Limit",
+            scope=json.dumps({"type": "user", "username": ADMIN.username}),
+            target=json.dumps({"type": "all"}),
+            measure="tokens",
+            threshold=10,
+            enforcement="block",
+        )
+        self.session.add(limit)
+        session = InvocationSession(
+            session_id="s_eval_limit",
+            agent_id=self.agent.id,
+            qualifier="DEFAULT",
+            user_id=ADMIN.username,
+            status="active",
+        )
+        inv = Invocation(
+            invocation_id="i_eval_limit",
+            session_id="s_eval_limit",
+            input_tokens=25,
+            output_tokens=25,
+            usage_source="agent_reported",
+            status="complete",
+        )
+        self.session.add(session)
+        self.session.add(inv)
+        self.session.commit()
+
+        _execute_run(self.run.id, self.tc.id, self.agent.id, "s1", "say hi", None, None, ADMIN)
+        self.session.expire_all()
+        updated = self.session.query(EvaluationRun).filter_by(id=self.run.id).first()
+        self.assertEqual(updated.status, "ERROR")
+        self.assertIn("Usage limit 'Eval Block Limit' exceeded", updated.get_errors()[0])
+        mock_invoke.assert_not_called()
+
+    def _throttled_admin(self, max_calls: int) -> None:
+        from app.models.usage_limit import UsageLimit
+        from app.models.session import InvocationSession
+        from app.models.invocation import Invocation
+        self.agent.source, self.agent.agent_framework = "deploy", "strands"
+        self.session.add(UsageLimit(
+            name="Eval Rate Limit", scope=json.dumps({"type": "user", "username": ADMIN.username}),
+            target=json.dumps({"type": "all"}), measure="tokens", threshold=10,
+            enforcement="throttle", max_calls=max_calls, per="minute",
+        ))
+        self.session.add(InvocationSession(session_id="s_eval_rate", agent_id=self.agent.id, qualifier="DEFAULT",
+                                           user_id=ADMIN.username, status="active"))
+        self.session.add(Invocation(invocation_id="i_eval_rate", session_id="s_eval_rate", input_tokens=50,
+                                    usage_source="agent_reported", status="complete"))
+        self.session.commit()
+
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
+    def test_eval_run_over_a_throttle_rate_fails_as_error(self, mock_invoke):
+        from app.routers.evaluations import _execute_run
+        self._throttled_admin(max_calls=1)
+        _execute_run(self.run.id, self.tc.id, self.agent.id, "s1", "say hi", None, None, ADMIN)
+        self.session.expire_all()
+        updated = self.session.query(EvaluationRun).filter_by(id=self.run.id).first()
+        self.assertEqual(updated.status, "ERROR")
+        self.assertIn("throttled to 1 calls per minute", updated.get_errors()[0])
+        mock_invoke.assert_not_called()
+
+    @patch("app.routers.evaluations.evals.run_batch_evaluation")
+    @patch("app.routers.evaluations.evals.wait_for_session_spans", return_value=[])
+    @patch("app.routers.evaluations._invoke_text", return_value=(None, "stopped", None))
+    def test_batch_runs_count_earlier_runs_of_the_batch(self, mock_invoke, _wait, _batch):
+        """Each batch run's invocation row is written as it's let through, so
+        it counts toward the rate for the runs after it."""
+        from app.routers.evaluations import _execute_batch_runs
+        self._throttled_admin(max_calls=3)  # one call already in the window
+        runs = [self.run]
+        for index in range(3):
+            run = EvaluationRun(test_case_id=self.tc.id, session_id=f"s-b{index}", status="PENDING",
+                                evaluation_mode="batch")
+            self.session.add(run)
+            runs.append(run)
+        self.session.commit()
+        _execute_batch_runs([(r.id, "say hi") for r in runs], self.agent.id, None, ADMIN)
+        self.session.expire_all()
+        errors = [self.session.query(EvaluationRun).filter_by(id=r.id).first().get_errors()[0] for r in runs]
+        self.assertEqual(mock_invoke.call_count, 2)
+        self.assertEqual(sum("throttled to 3 calls per minute" in e for e in errors), 2)
+
+    def test_concurrent_single_runs_count_each_other(self):
+        """A run's invocation row exists while the agent is being called, so a
+        run started meanwhile sees it (issue #154)."""
+        from app.routers import evaluations as router
+        from app.models.invocation import Invocation
+        self._throttled_admin(max_calls=2)  # one call already in the window
+        second = EvaluationRun(test_case_id=self.tc.id, session_id="s-second", status="PENDING",
+                               evaluation_mode="on_demand")
+        self.session.add(second)
+        self.session.commit()
+        seen: list[str] = []
+
+        def invoke_while_another_starts(*args, **kwargs):
+            # While the first run is calling the agent, a second one starts.
+            if not seen:
+                seen.append("first")
+                router._execute_run(second.id, self.tc.id, self.agent.id, "s-second", "say hi", None, None, ADMIN)
+            return router._Invoked("hi", None)
+
+        with patch.object(router, "_invoke_text", side_effect=invoke_while_another_starts), \
+                patch.object(router.evals, "wait_for_session_spans", return_value=[]):
+            router._execute_run(self.run.id, self.tc.id, self.agent.id, "s1", "say hi", None, None, ADMIN)
+        self.session.expire_all()
+        self.assertEqual(self.session.query(EvaluationRun).filter_by(id=second.id).first().status, "ERROR")
+        self.assertIn("throttled to 2 calls per minute",
+                      self.session.query(EvaluationRun).filter_by(id=second.id).first().get_errors()[0])
+        # The first run's row was written before the call and completed after it.
+        first = self.session.query(Invocation).filter_by(session_id="s1").one()
+        self.assertEqual((first.status, first.response_text), ("complete", "hi"))
 
 
 class TestExecuteRunAll(unittest.TestCase):

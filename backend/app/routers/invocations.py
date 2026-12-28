@@ -7,10 +7,10 @@ import os
 import time
 import uuid
 from datetime import datetime
-from typing import Any, List, AsyncGenerator, Optional
+from typing import Any, List, AsyncGenerator, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -40,6 +40,34 @@ from app.routers.utils import (
 from app.backends import InvokeRequest as BackendInvokeRequest, backend_for
 from app.backends import agents as backend_agents
 from app.services.agentcore import invoke_agent_ws
+from app.services.redaction import caller_error_detail, public_error_message
+from app.services.harness import with_server_built_tools
+from app.services.caller_tools import (
+    MAX_CALLER_TOOLS,
+    MAX_DESCRIPTION_CHARS,
+    MAX_TOOL_RESULT_CHARS,
+    MAX_TOOL_RESULTS,
+    MAX_TOOL_RESULTS_TOTAL_CHARS,
+    RUN_SETTING_FIELDS,
+    CallerToolError,
+    build_caller_tools,
+    caller_tools_enabled,
+    load_pending,
+    match_tool_results,
+    inline_function_names,
+    pending_state,
+    public_calls,
+    reserved_tool_names,
+    reserved_tool_prefixes,
+)
+from app.services.run_limits import (
+    CONFIRMATION_TOOL,
+    RunLimits,
+    ceilings_from_config,
+    narrow,
+    narrow_allowed_tools,
+    sanitize_limit_reached,
+)
 from app.services.guardrails import (
     GuardrailError,
     guardrail_block_from_config_json,
@@ -57,11 +85,56 @@ from app.services.credential import credential_provider_name
 from app.services.mcp import user_api_key_secret_name
 from app.services.latency import compute_client_duration, compute_cold_start
 from app.services.secrets import get_secret
-from app.services.tokens import count_input_tokens, count_output_tokens
+from app.services.token_usage import (
+    USAGE_SOURCE_HARNESS,
+    HarnessLegTracker,
+    UsageCollector,
+    apply_usage,
+    finalize_usage,
+    usage_event_fields,
+)
+from app.services.tool_input_display import APPROVAL_INPUT_MAX_BYTES, format_tool_input
+from app.services.usage_limits import check_agent_usage_limits
+from app.services.model_catalog import get_model_family
 from app.routers.agents import derive_log_group
 
 
 router = APIRouter(prefix="/api/agents", tags=["invocations"])
+
+
+# Agents deployed before issue #128 cut the input at this many characters and
+# didn't say so. A summary that long from an agent that doesn't report the
+# input size is treated as truncated until the agent is redeployed.
+_LEGACY_SUMMARY_CHARS = 500
+
+
+def _agent_tool_input_fields(reason: dict[str, Any]) -> dict[str, Any]:
+    """The tool-input fields of an approval request, from an agent interrupt reason.
+
+    A request is marked truncated when the agent says so, when its summary is
+    over the review limit, or when an agent that predates size reporting sent
+    a summary long enough to have been cut. Approval of a truncated request
+    is refused (see the decision mapping below).
+    """
+    summary = reason.get("tool_input_summary") or ""
+    if not isinstance(summary, str):
+        summary = str(summary)
+    size = reason.get("tool_input_size")
+    if isinstance(size, bool) or not isinstance(size, int):
+        return {
+            "tool_input_summary": summary,
+            "tool_input_size": None,
+            "tool_input_truncated": len(summary) >= _LEGACY_SUMMARY_CHARS,
+        }
+    truncated = bool(reason.get("tool_input_truncated"))
+    encoded = summary.encode("utf-8")
+    if len(encoded) > APPROVAL_INPUT_MAX_BYTES:
+        summary = encoded[:APPROVAL_INPUT_MAX_BYTES].decode("utf-8", errors="ignore")
+        truncated = True
+    return {"tool_input_summary": summary, "tool_input_size": size, "tool_input_truncated": truncated}
+
+
+_TRUNCATED_DENIAL_REASON = "The tool input was too large to review in full, so it can't be approved."
 
 
 def _decode_jwt_claims(token: str) -> dict[str, Any] | None:
@@ -121,9 +194,29 @@ def _extract_token_summary(token: str, token_type: str = "user", source: str | N
 
 
 # Pydantic models
+class CallerTool(BaseModel):
+    """A caller-defined inline function for one run (issue #97, managed agents).
+
+    The harness doesn't run it: the run stops with a tool_call_request and
+    the caller sends the result back as tool_results.
+    """
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$", description="Tool name; must not reuse an agent, connector or built-in tool name")
+    description: str = Field(..., min_length=1, max_length=MAX_DESCRIPTION_CHARS, description="What the tool does, for the model")
+    input_schema: dict[str, Any] = Field(..., description="JSON Schema for the tool's input (type 'object')")
+
+
+class ToolResult(BaseModel):
+    """The caller's result for one pending inline function call."""
+    model_config = ConfigDict(extra="forbid")
+    tool_use_id: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$", description="tool_use_id from the tool_call_request")
+    content: str = Field(..., max_length=MAX_TOOL_RESULT_CHARS, description="The result, as text")
+    status: Literal["success", "error"] = Field(default="success", description="'error' tells the model the call failed")
+
+
 class InvokeRequest(BaseModel):
     """Request body for agent invocation."""
-    prompt: str = Field(..., description="Prompt to send to the agent")
+    prompt: str | None = Field(default=None, description="Prompt to send to the agent (required unless tool_results is sent)")
     qualifier: str = Field(default="DEFAULT", description="Endpoint qualifier to use")
     session_id: str | None = Field(default=None, description="Existing session ID to reuse (runtimeSessionId)")
     credential_id: int | None = Field(default=None, description="Authorizer credential ID for token generation")
@@ -133,6 +226,78 @@ class InvokeRequest(BaseModel):
     connector_ids: list[int] | None = Field(default=None, description="User-enabled MCP connector IDs for runtime tool access")
     guardrail_id: str | None = Field(default=None, max_length=2048, description="Per-invocation guardrail (must be the agent's guardrail or an allowed alternate)")
     guardrail_version: str | None = Field(default=None, max_length=16, description="Version for guardrail_id (default DRAFT)")
+    # Per-run limits (issue #97). Each can only lower the agent's ceiling; a
+    # higher value is lowered to the ceiling and reported in session_start.
+    max_iterations: int | None = Field(default=None, ge=1, description="Model calls (agent loop iterations) for this run")
+    timeout_seconds: int | None = Field(default=None, ge=1, description="Wall-clock seconds for this run")
+    max_output_tokens: int | None = Field(default=None, ge=1, description="Output tokens across all model calls of this run")
+    allowed_tools: list[str] | None = Field(default=None, max_length=64, description="Managed agents only: a subset of the agent's allowed tools for this run")
+    # Caller-defined inline functions (issue #97, managed agents whose owner
+    # turned them on). A resume sends tool_results instead of a prompt, with
+    # the session_id; it reuses the run's settings and tools.
+    tools: list[CallerTool] | None = Field(default=None, max_length=MAX_CALLER_TOOLS, description="Managed agents only: inline functions the caller answers")
+    tool_results: list[ToolResult] | None = Field(default=None, min_length=1, max_length=MAX_TOOL_RESULTS, description="Results for the session's pending tool calls; resumes the run")
+
+    @model_validator(mode="after")
+    def _prompt_or_results(self) -> "InvokeRequest":
+        if self.tool_results is None and self.prompt is None:
+            raise ValueError("prompt is required")
+        if self.tool_results is not None and self.prompt is not None:
+            raise ValueError("send either prompt or tool_results, not both")
+        if self.tool_results and sum(len(r.content) for r in self.tool_results) > MAX_TOOL_RESULTS_TOTAL_CHARS:
+            raise ValueError(f"tool_results content can total at most {MAX_TOOL_RESULTS_TOTAL_CHARS} characters")
+        return self
+
+
+def _agent_config_json(agent: Agent) -> dict[str, Any]:
+    """The agent's AGENT_CONFIG_JSON, or {} when absent or unreadable."""
+    raw = next((e.value for e in agent.config_entries if e.key == "AGENT_CONFIG_JSON"), None)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _resolve_run_settings(
+    agent: Agent, request_body: InvokeRequest, caller_tool_names: list[str] | None = None,
+) -> tuple[RunLimits, list[str], list[str] | None]:
+    """Effective limits, the fields lowered to a ceiling, and allowed tools.
+
+    The agent owner's ceilings come from AGENT_CONFIG_JSON (Loom defaults
+    when unset); the caller can only narrow them (issue #97). The caller's
+    own inline functions stay allowed: the owner turned them on.
+    """
+    config = _agent_config_json(agent)
+    requested = RunLimits(
+        max_iterations=request_body.max_iterations,
+        timeout_seconds=request_body.timeout_seconds,
+        max_output_tokens=request_body.max_output_tokens,
+    )
+    effective, clamped = narrow(requested, ceilings_from_config(config))
+
+    if agent.source != "harness":
+        if request_body.allowed_tools is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="allowed_tools is only available for managed agents",
+            )
+        return effective, clamped, None
+    stored_tools = config.get("allowed_tools")
+    deploy_tools = (config.get("harness_config") or {}).get("deploy_tools") or []
+    required = [CONFIRMATION_TOOL] if any(
+        isinstance(t, dict) and t.get("name") == CONFIRMATION_TOOL for t in deploy_tools
+    ) else []
+    required.extend(caller_tool_names or [])
+    try:
+        allowed_tools = narrow_allowed_tools(
+            request_body.allowed_tools, stored_tools if isinstance(stored_tools, list) else None, required,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return effective, clamped, allowed_tools
 
 
 class InvocationResponse(BaseModel):
@@ -151,6 +316,10 @@ class InvocationResponse(BaseModel):
     error_message: str | None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    cache_write_input_tokens: int | None = None
+    model_calls: int | None = None
+    usage_source: str | None = None
     estimated_cost: float | None = None
     compute_cost: float | None = None
     compute_cpu_cost: float | None = None
@@ -181,6 +350,8 @@ class SessionResponse(BaseModel):
     user_id: str | None = None
     hidden_at: str | None = None
     invocations: List[InvocationResponse]
+    # Inline function calls waiting for the caller's results (issue #97).
+    pending_tool_calls: list[dict[str, Any]] | None = None
 
 
 def compute_live_status(session: InvocationSession, db: Session) -> str:
@@ -364,6 +535,36 @@ def _validate_guardrail_selection(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
+def _add_run_limits(
+    data: dict[str, Any], run_limits: RunLimits | None, clamped: list[str] | None,
+    allowed_tools: list[str] | None = None,
+) -> None:
+    """Report the limits a run actually got in its session_start event."""
+    if run_limits is not None:
+        data["run_limits"] = run_limits.to_dict()
+    if clamped:
+        data["run_limits_clamped"] = list(clamped)
+    if allowed_tools is not None:
+        data["allowed_tools"] = list(allowed_tools)
+
+
+def _harness_run_kwargs(run_limits: RunLimits | None, allowed_tools: list[str] | None) -> dict[str, Any]:
+    """InvokeHarness overrides for one run, sent on the first leg and every resume.
+
+    Each value overrides the harness default for that call, so every leg
+    has to carry them; a resume without them would run with the harness's
+    deploy-time values instead of the caller's narrower ones.
+    """
+    kwargs: dict[str, Any] = {}
+    if run_limits is not None:
+        kwargs["max_iterations"] = run_limits.max_iterations
+        kwargs["timeout_seconds"] = run_limits.timeout_seconds
+        kwargs["max_tokens"] = run_limits.max_output_tokens
+    if allowed_tools is not None:
+        kwargs["allowed_tools"] = allowed_tools
+    return kwargs
+
+
 def format_sse_event(event: str, data: dict) -> str:
     """
     Format a Server-Sent Event message.
@@ -389,12 +590,16 @@ def _finalize_invocation(
     thinking_chunks: list[str],
     client_invoke_time: float,
     chunk_generator: Any | None = None,
+    usage: UsageCollector | None = None,
 ) -> None:
     """Finalize an invocation: drain remaining chunks, compute metrics, update DB.
 
     Designed to run in a background thread so that metrics are captured even
-    when the client disconnects mid-stream.
+    when the client disconnects mid-stream. ``usage`` carries whatever the
+    agent reported before the disconnect; the drain adds the rest.
     """
+    if usage is None:
+        usage = UsageCollector()
     # Drain any remaining chunks from the agent stream
     if chunk_generator is not None:
         try:
@@ -404,6 +609,9 @@ def _finalize_invocation(
                 elif chunk.get("type") == "structured":
                     structured = chunk["content"]
                     if isinstance(structured, dict):
+                        if "usage" in structured:
+                            usage.record_agent_event(structured["usage"])
+                            continue
                         data = structured.get("data")
                         if isinstance(data, str) and data:
                             response_chunks.append(data)
@@ -457,30 +665,9 @@ def _finalize_invocation(
     except Exception as cw_err:
         logger.exception("[finalize] CloudWatch retrieval failed for session %s: %s", session_id, cw_err)
 
-    # Token counting
+    # Token usage: what the agent reported, else an estimate
     output_text = "".join(response_chunks) if response_chunks else ""
-    if agent_model_id:
-        input_tokens = count_input_tokens(agent_model_id, prompt, region)
-        output_tokens = count_output_tokens(agent_model_id, output_text, region)
-    else:
-        input_tokens = max(1, len(prompt) // 4)
-        output_tokens = max(1, len(output_text) // 4)
-        logger.info("[finalize] Token count via heuristic (no model_id): input=%d output=%d", input_tokens, output_tokens)
-
-    # Cost calculation
-    estimated_cost = None
-    if agent_model_id:
-        from app.routers.agents import DEFAULT_REGION
-        from app.services.model_catalog import get_merged_models
-        models = get_merged_models(DEFAULT_REGION)
-        model_pricing = next((m for m in models if m["model_id"] == agent_model_id), None)
-        if model_pricing:
-            input_price = model_pricing.get("input_price_per_1k_tokens", 0)
-            output_price = model_pricing.get("output_price_per_1k_tokens", 0)
-            estimated_cost = round(
-                (input_tokens / 1000 * input_price) + (output_tokens / 1000 * output_price),
-                6,
-            )
+    usage_result = finalize_usage(usage, agent_model_id, prompt, output_text, region)
 
     # Compute cost: estimate from measured duration using default resource allocation.
     duration_seconds = client_done_time - client_invoke_time
@@ -512,9 +699,7 @@ def _finalize_invocation(
                 inv.cold_start_latency_ms = compute_cold_start(client_invoke_time, agent_start_time_val)
             inv.response_text = "".join(response_chunks) if response_chunks else None
             inv.thinking_text = "\n".join(thinking_chunks) if thinking_chunks else None
-            inv.input_tokens = input_tokens
-            inv.output_tokens = output_tokens
-            inv.estimated_cost = estimated_cost
+            apply_usage(inv, usage_result)
             inv.compute_cost = compute_cost
             inv.compute_cpu_cost = compute_cpu_cost
             inv.compute_memory_cost = compute_memory_cost
@@ -530,8 +715,8 @@ def _finalize_invocation(
         if sess:
             sess.status = "complete"
         db.commit()
-        logger.info("[finalize] Completed finalization for invocation %s (cost_source=%s input=%d output=%d cost=%s)",
-                     invocation_id, cost_source, input_tokens, output_tokens, estimated_cost)
+        logger.info("[finalize] Completed finalization for invocation %s (cost_source=%s usage_source=%s cost=%s)",
+                     invocation_id, cost_source, usage_result.usage_source, usage_result.estimated_cost)
     except Exception as e:
         db.rollback()
         logger.exception("[finalize] DB update failed for invocation %s: %s", invocation_id, e)
@@ -555,7 +740,10 @@ async def invoke_agent_stream(
     supports_elicitation: bool = False,
     user_access_token: str | None = None,
     delegation_mode: str = "m2m",
+    usage_warnings: list[str] | None = None,
     guardrail_override: dict[str, str] | None = None,
+    run_limits: RunLimits | None = None,
+    run_limits_clamped: list[str] | None = None,
 ) -> AsyncGenerator[str, None]:
     """
     Invoke the agent and yield SSE events as the response streams.
@@ -586,6 +774,7 @@ async def invoke_agent_stream(
         logger.info("Runtime model override: %s (default: %s)", runtime_model_id, agent_model_id)
         agent_model_id = runtime_model_id
     invocation.model_id = agent_model_id
+    invocation.model_family = get_model_family(agent_model_id) if agent_model_id else None
 
     runtime_id = agent.runtime_id
     qualifier = session.qualifier
@@ -607,6 +796,8 @@ async def invoke_agent_stream(
     }
     if token_source:
         session_start_data["token_source"] = token_source
+    if usage_warnings:
+        session_start_data["usage_warnings"] = usage_warnings
     if access_token:
         session_start_data["has_token"] = True
         token_summary = _extract_token_summary(access_token, "user", token_source)
@@ -615,6 +806,7 @@ async def invoke_agent_stream(
     session_start_data["delegation_mode"] = delegation_mode
     if delegation_mode == "obo":
         session_start_data["has_user_access_token"] = bool(user_access_token)
+    _add_run_limits(session_start_data, run_limits, run_limits_clamped)
     yield format_sse_event("session_start", session_start_data)
 
     # Validate OBO precondition: user access token must be present
@@ -638,6 +830,7 @@ async def invoke_agent_stream(
     # Shared state between streaming and finalization
     response_chunks: list[str] = []
     thinking_chunks: list[str] = []
+    usage = UsageCollector()
     chunk_generator = None
     stream_drained = False
     aws_request_id: str | None = None
@@ -658,6 +851,7 @@ async def invoke_agent_stream(
                 "approval_policies": approval_policies,
                 "supports_elicitation": supports_elicitation,
                 "guardrail": guardrail_override,
+                "run_limits": run_limits.to_dict() if run_limits else None,
             },
         ))
 
@@ -683,11 +877,21 @@ async def invoke_agent_stream(
                 structured = chunk["content"]
                 if isinstance(structured, dict):
                     logger.info("Structured event keys: %s", list(structured.keys()))
+                    # Token usage the agent measured for this leg (issue #94).
+                    # Recorded, not relayed: session_end carries the total.
+                    if "usage" in structured:
+                        usage.record_agent_event(structured["usage"])
+                        continue
                     # Guardrail intervention/detection reported by the agent
                     # runtime (issue #17) — Loom only relays it.
                     guardrail_evt = structured.get("guardrail")
                     if isinstance(guardrail_evt, dict):
                         yield format_sse_event("guardrail", sanitize_guardrail_event(guardrail_evt))
+                        continue
+                    # A run limit ended the agent's loop (issue #97).
+                    limit_evt = sanitize_limit_reached(structured.get("limit_reached"))
+                    if limit_evt:
+                        yield format_sse_event("limit_reached", limit_evt)
                         continue
                     # Tool use event forwarded from the agent handler
                     tool_use = structured.get("tool_use")
@@ -741,6 +945,7 @@ async def invoke_agent_stream(
                                 "supports_elicitation": True,
                                 "elicitation_response": {"action": elicit_action, "content": elicit_content},
                                 "guardrail": guardrail_override,
+                                "run_limits": run_limits.to_dict() if run_limits else None,
                             },
                         ))
 
@@ -758,9 +963,15 @@ async def invoke_agent_stream(
                             elif rchunk.get("type") == "structured":
                                 rs = rchunk["content"]
                                 if isinstance(rs, dict):
+                                    if "usage" in rs:
+                                        usage.record_agent_event(rs["usage"])
+                                        continue
                                     rguard = rs.get("guardrail")
                                     if isinstance(rguard, dict):
                                         yield format_sse_event("guardrail", sanitize_guardrail_event(rguard))
+                                    rlimit = sanitize_limit_reached(rs.get("limit_reached"))
+                                    if rlimit:
+                                        yield format_sse_event("limit_reached", rlimit)
                                     rtool = rs.get("tool_use")
                                     if isinstance(rtool, dict) and rtool.get("name"):
                                         yield format_sse_event("tool_use", {"name": rtool["name"]})
@@ -782,7 +993,7 @@ async def invoke_agent_stream(
                                 "interrupt_id": intr.get("id", ""),
                                 "interrupt_name": intr.get("name", ""),
                                 "tool_name": intr.get("reason", {}).get("tool_name", intr.get("name", "")),
-                                "tool_input_summary": intr.get("reason", {}).get("tool_input_summary", ""),
+                                **_agent_tool_input_fields(intr.get("reason", {})),
                                 "policy_name": intr.get("reason", {}).get("policy_name", ""),
                                 "policy_type": intr.get("reason", {}).get("policy_type", "loop_hook"),
                                 "approval_mode": intr.get("reason", {}).get("approval_mode", "require_approval"),
@@ -794,11 +1005,16 @@ async def invoke_agent_stream(
                             timeout = intr.get("reason", {}).get("timeout_seconds", 300)
                             decision = await wait_for_approval(request_id, timeout=float(timeout))
                             decision_str = decision.get("decision", "timeout")
+                            decision_reason = decision.get("reason")
+                            if approval_event["tool_input_truncated"] and decision_str in ("approved", "trusted"):
+                                # Nobody saw all of the input, so it can't be approved.
+                                decision_str = "rejected"
+                                decision_reason = _TRUNCATED_DENIAL_REASON
                             yield format_sse_event("approval_resolved", {
                                 "request_id": request_id,
                                 "status": decision_str,
                                 "decided_by": decision.get("decided_by"),
-                                "reason": decision.get("reason"),
+                                "reason": decision_reason,
                             })
 
                             # Map decision to interrupt response value
@@ -825,6 +1041,7 @@ async def invoke_agent_stream(
                                     "runtime_model_id": runtime_model_id,
                                     "interrupt_response": interrupt_response_payload,
                                     "guardrail": guardrail_override,
+                                    "run_limits": run_limits.to_dict() if run_limits else None,
                                 },
                             ))
 
@@ -842,9 +1059,15 @@ async def invoke_agent_stream(
                                 elif rchunk.get("type") == "structured":
                                     rs = rchunk["content"]
                                     if isinstance(rs, dict):
+                                        if "usage" in rs:
+                                            usage.record_agent_event(rs["usage"])
+                                            continue
                                         rguard = rs.get("guardrail")
                                         if isinstance(rguard, dict):
                                             yield format_sse_event("guardrail", sanitize_guardrail_event(rguard))
+                                        rlimit = sanitize_limit_reached(rs.get("limit_reached"))
+                                        if rlimit:
+                                            yield format_sse_event("limit_reached", rlimit)
                                         rtool = rs.get("tool_use")
                                         if isinstance(rtool, dict) and rtool.get("name"):
                                             yield format_sse_event("tool_use", {"name": rtool["name"]})
@@ -934,29 +1157,12 @@ async def invoke_agent_stream(
         invocation.response_text = "".join(response_chunks) if response_chunks else None
         invocation.thinking_text = "\n".join(thinking_chunks) if thinking_chunks else None
 
-        # Token counting via Bedrock CountTokens API (falls back to heuristic)
+        # Token usage: what the agent reported, else an estimate (CountTokens
+        # API, falling back to a heuristic) from the prompt and response.
         output_text = "".join(response_chunks) if response_chunks else ""
-        if agent_model_id:
-            input_tokens = await asyncio.to_thread(count_input_tokens, agent_model_id, prompt, region)
-            output_tokens = await asyncio.to_thread(count_output_tokens, agent_model_id, output_text, region)
-        else:
-            input_tokens = max(1, len(prompt) // 4)
-            output_tokens = max(1, len(output_text) // 4)
-            logger.info("Token count via heuristic (no model_id): input=%d output=%d", input_tokens, output_tokens)
-
-        # Cost calculation
-        estimated_cost = None
-        if agent_model_id:
-            from app.routers.agents import DEFAULT_REGION
-            from app.services.model_catalog import get_merged_models
-            models = await asyncio.to_thread(get_merged_models, DEFAULT_REGION)
-            model_pricing = next((m for m in models if m["model_id"] == agent_model_id), None)
-            if model_pricing:
-                input_price = model_pricing.get("input_price_per_1k_tokens", 0)
-                output_price = model_pricing.get("output_price_per_1k_tokens", 0)
-                estimated_cost = round(
-                    (input_tokens / 1000 * input_price) + (output_tokens / 1000 * output_price), 6,
-                )
+        usage_result = await asyncio.to_thread(
+            finalize_usage, usage, agent_model_id, prompt, output_text, region,
+        )
 
         # Compute cost: estimate from measured duration using default resource allocation.
         duration_seconds = client_done_time - client_invoke_time
@@ -975,9 +1181,7 @@ async def invoke_agent_stream(
 
         # Note: idle costs are NOT set here — they are backfilled when the
         # session enters idle state (see _backfill_idle_costs).
-        invocation.input_tokens = input_tokens
-        invocation.output_tokens = output_tokens
-        invocation.estimated_cost = estimated_cost
+        apply_usage(invocation, usage_result)
         invocation.compute_cost = compute_cost
         invocation.compute_cpu_cost = compute_cpu_cost
         invocation.compute_memory_cost = compute_memory_cost
@@ -999,9 +1203,7 @@ async def invoke_agent_stream(
             "client_duration_ms": invocation.client_duration_ms,
             "cold_start_latency_ms": invocation.cold_start_latency_ms,
             "agent_start_time": invocation.agent_start_time,
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "estimated_cost": estimated_cost,
+            **usage_event_fields(usage_result),
             "compute_cost": compute_cost,
             "compute_cpu_cost": round(compute_cpu_cost * (1.0 - _get_io_discount(db)), 6),
             "compute_memory_cost": compute_memory_cost,
@@ -1013,26 +1215,30 @@ async def invoke_agent_stream(
         })
 
     except Exception as e:
-        # Handle errors — include full exception details for debugging
+        # Full exception details go to the server log only. The caller (and
+        # invocation history, which the same users read) gets
+        # public_error_message, which keeps AWS's own error text but not the
+        # raw response or an arbitrary exception's internals.
         error_detail = str(e)
         if hasattr(e, "response"):
             try:
                 error_detail = f"{error_detail} | Response: {e.response}"
             except Exception:
                 pass
-        logger.error("Invocation failed for agent %s session %s (token_source=%s): %s",
-                      agent.id, session_id, token_source, error_detail)
+        logger.error("Invocation %s failed for agent %s session %s (token_source=%s): %s",
+                      invocation_id, agent.id, session_id, token_source, error_detail)
+        public_detail = public_error_message(e, reference=invocation_id)
         client_done_time = time.time()
         invocation.client_done_time = client_done_time
         invocation.client_duration_ms = compute_client_duration(client_invoke_time, client_done_time)
         invocation.status = "error"
-        invocation.error_message = error_detail
+        invocation.error_message = public_detail
         session.status = "error"
         finalized = True
         db.commit()
 
         yield format_sse_event("error", {
-            "message": f"Invocation failed: {error_detail}"
+            "message": f"Invocation failed: {public_detail}"
         })
 
     finally:
@@ -1047,7 +1253,7 @@ async def invoke_agent_stream(
                 args=(
                     invocation_id, session_id, runtime_id, qualifier, region,
                     agent_model_id, prompt, response_chunks, thinking_chunks,
-                    client_invoke_time, remaining_gen,
+                    client_invoke_time, remaining_gen, usage,
                 ),
                 daemon=True,
             )
@@ -1068,12 +1274,28 @@ async def invoke_harness_agent_stream(
     dynamic_tools: list[dict[str, Any]] | None = None,
     user_access_token: str | None = None,
     delegation_mode: str = "m2m",
+    usage_warnings: list[str] | None = None,
     guardrail_override: dict[str, str] | None = None,
+    run_limits: RunLimits | None = None,
+    run_limits_clamped: list[str] | None = None,
+    allowed_tools: list[str] | None = None,
+    caller_tools: list[dict[str, Any]] | None = None,
+    resume_results: list[dict[str, Any]] | None = None,
+    run_settings: dict[str, Any] | None = None,
+    restore_pending: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """Invoke a harness-deployed agent and yield SSE events.
 
     Translates the harness streaming response to the same SSE format as
     invoke_agent_stream so the frontend works without modification.
+
+    Caller-defined inline functions (issue #97): ``caller_tools`` are the
+    run's harness inline_function tools. When the run stops on calls the
+    caller answers, their details and ``run_settings`` are kept on the
+    session, a ``tool_call_request`` event lists them and the stream ends.
+    ``resume_results`` starts the run again from the caller's results
+    instead of a prompt; ``restore_pending`` is the session's pending record
+    to put back if the harness never took them.
     """
     session_id = session.session_id
     invocation_id = invocation.invocation_id
@@ -1098,6 +1320,7 @@ async def invoke_harness_agent_stream(
     if runtime_model_id:
         agent_model_id = runtime_model_id
     invocation.model_id = agent_model_id
+    invocation.model_family = get_model_family(agent_model_id) if agent_model_id else None
 
     # Guardrails (issue #17): an InvokeHarness `model` override replaces the
     # harness's whole model config for this call, so whenever Loom sends one
@@ -1117,11 +1340,16 @@ async def invoke_harness_agent_stream(
     # Each MCP server has its own OAuth2 credentials — resolve a
     # client_credentials token per server and inject as a Bearer header.
     invoke_tools: list[dict[str, Any]] | None = None
+    deploy_tools: list[dict[str, Any]] = []
+    parsed_harness_config: dict[str, Any] = {}
     if config_json_str:
         try:
             parsed_config = _json.loads(config_json_str)
+            if isinstance(parsed_config, dict):
+                parsed_harness_config = parsed_config
             harness_config = parsed_config.get("harness_config", {})
             configured_tools = harness_config.get("tools", [])
+            deploy_tools = harness_config.get("deploy_tools", [])
             mcp_servers_config = parsed_config.get("integrations", {}).get("mcp_servers", [])
 
             # Build name → auth_type lookup from stored config
@@ -1215,6 +1443,14 @@ async def invoke_harness_agent_stream(
                 existing_headers.update(dynamic_headers)
                 existing_remote["headers"] = existing_headers
 
+    invoke_tools = with_server_built_tools(invoke_tools, deploy_tools)
+    if caller_tools:
+        # Invoke-time tools replace the harness's configured ones, so the
+        # caller's tools go on top of the full list.
+        if invoke_tools is None:
+            invoke_tools = with_server_built_tools([], deploy_tools) or []
+        invoke_tools = [*invoke_tools, *(_json.loads(_json.dumps(t)) for t in caller_tools)]
+
     invocation.client_invoke_time = client_invoke_time
     invocation.status = "streaming"
     session.status = "streaming"
@@ -1234,6 +1470,9 @@ async def invoke_harness_agent_stream(
         harness_token_summary = _extract_token_summary(access_token, "user", token_source)
         if harness_token_summary:
             harness_start_data["user_token"] = harness_token_summary
+    _add_run_limits(harness_start_data, run_limits, run_limits_clamped, allowed_tools)
+    if usage_warnings:
+        harness_start_data["usage_warnings"] = usage_warnings
     yield format_sse_event("session_start", harness_start_data)
 
     if delegation_mode == "obo" and not user_access_token:
@@ -1253,200 +1492,221 @@ async def invoke_harness_agent_stream(
         return
 
     response_chunks: list[str] = []
-    harness_input_tokens = 0
-    harness_output_tokens = 0
+    usage = UsageCollector(measured_source=USAGE_SOURCE_HARNESS)
+    legs = HarnessLegTracker(usage, agent_model_id, agent.region)
+    run_kwargs = _harness_run_kwargs(run_limits, allowed_tools)
+    # Calls a stop can be waiting on (issue #97): the caller's own tools,
+    # which go back to the caller, and the agent's inline functions, which go
+    # through the approval flow. Anything else is ignored: a built-in tool's
+    # message also ends with stopReason tool_use, and the harness runs those.
+    caller_answered = {t["name"] for t in caller_tools or []}
+    inline_names = inline_function_names(parsed_harness_config) | caller_answered
+    pending_calls: list[dict[str, Any]] | None = None
+    first_leg = {"received": False}
 
-    try:
-        backend, backend_ref = backend_for(agent)
-        chunk_generator = backend.invoke(backend_ref, BackendInvokeRequest(
+    backend, backend_ref = backend_for(agent)
+
+    def _resume(results: list[dict[str, Any]]):
+        legs.start("\n".join(r["content"] for r in results))
+        return backend.invoke(backend_ref, BackendInvokeRequest(
             session_id=session_id,
-            prompt=prompt,
+            prompt="",
             actor_id=actor_id,
             access_token=access_token,
             user_access_token=user_access_token,
             options={
-                "model_id": harness_model_override,
+                "results": results,
                 "tools": invoke_tools,
+                "guardrail_ref": harness_guardrail_ref,
+                "model_id": harness_model_override,
                 "provider": agent_provider,
                 "litellm_api_key_arn": agent_litellm_api_key_arn,
                 "litellm_api_base": agent_litellm_api_base,
                 "additional_params": harness_additional,
-                "guardrail_ref": harness_guardrail_ref,
+                **run_kwargs,
             },
         ))
 
-        _sentinel = object()
-
-        def _next_chunk():
-            return next(chunk_generator, _sentinel)
-
+    async def _drain(generator: Any, holder: dict[str, Any]) -> AsyncGenerator[str, None]:
+        """Relay one leg's chunks as SSE; leave its tool_use_stop in holder."""
+        sentinel = object()
         while True:
-            chunk = await asyncio.to_thread(_next_chunk)
-            if chunk is _sentinel:
-                break
-
-            if chunk.get("type") == "text":
+            chunk = await asyncio.to_thread(next, generator, sentinel)
+            if chunk is sentinel:
+                return
+            holder["received"] = True
+            kind = chunk.get("type")
+            if kind == "text":
                 text_content = chunk["content"]
                 response_chunks.append(text_content)
+                legs.add_text(text_content)
                 yield format_sse_event("chunk", {"text": text_content})
-            elif chunk.get("type") == "tool_use_stop":
-                # Inline function HITL: the harness paused waiting for a tool result.
-                # Loop to handle multiple consecutive HITL rounds.
-                from app.routers.approvals import create_approval_request, wait_for_approval
-
-                pending_tool_stop = chunk["content"]
-                logger.info("HITL tool_use_stop event: %s", json.dumps(pending_tool_stop))
-
-                while pending_tool_stop is not None:
-                    tool_use_id = pending_tool_stop["tool_use_id"]
-                    tool_name = pending_tool_stop.get("tool_name") or "user_confirmation"
-                    tool_input = pending_tool_stop.get("tool_input", {})
-                    pending_tool_stop = None
-
-                    logger.info(
-                        "HITL inline function called: tool=%s id=%s input=%s",
-                        tool_name, tool_use_id, json.dumps(tool_input),
-                    )
-
-                    request_id = create_approval_request(requester_id=session.user_id)
-                    approval_event = {
-                        "request_id": request_id,
-                        "tool_name": tool_name,
-                        "tool_input_summary": tool_input.get("action_summary") or tool_input.get("message") or json.dumps(tool_input)[:200],
-                        "policy_name": tool_input.get("risk_level", ""),
-                        "policy_type": "inline_function",
-                        "approval_mode": "require_approval",
-                        "timeout_seconds": 300,
-                        "session_id": session_id,
-                    }
-                    logger.info("HITL approval_request: %s", json.dumps(approval_event))
-                    yield format_sse_event("approval_request", approval_event)
-
-                    decision = await wait_for_approval(request_id, timeout=300.0)
-                    decision_str = decision.get("decision", "timeout")
-                    logger.info(
-                        "HITL approval decision: request_id=%s decision=%s decided_by=%s reason=%s",
-                        request_id, decision_str, decision.get("decided_by"), decision.get("reason"),
-                    )
-                    yield format_sse_event("approval_resolved", {
-                        "request_id": request_id,
-                        "status": decision_str,
-                        "decided_by": decision.get("decided_by"),
-                        "reason": decision.get("reason"),
-                    })
-
-                    if decision_str == "approved":
-                        tool_result_content = json.dumps({"approved": True, "message": "User approved the action."})
-                        tool_result_status = "success"
-                    else:
-                        reason = decision.get("reason", "User denied the action.")
-                        tool_result_content = json.dumps({"approved": False, "message": reason})
-                        tool_result_status = "error"
-
-                    logger.info(
-                        "HITL resuming harness: tool=%s status=%s content=%s",
-                        tool_name, tool_result_status, tool_result_content,
-                    )
-                    resume_generator = backend.invoke(backend_ref, BackendInvokeRequest(
-                        session_id=session_id,
-                        prompt="",
-                        actor_id=actor_id,
-                        access_token=access_token,
-                        user_access_token=user_access_token,
-                        options={
-                            "tool_use_id": tool_use_id,
-                            "tool_name": tool_name,
-                            "tool_input": tool_input,
-                            "tool_result_content": tool_result_content,
-                            "tool_result_status": tool_result_status,
-                            "tools": invoke_tools,
-                        },
-                    ))
-
-                    def _next_resume():
-                        return next(resume_generator, _sentinel)
-
-                    while True:
-                        rchunk = await asyncio.to_thread(_next_resume)
-                        if rchunk is _sentinel:
-                            break
-                        if rchunk.get("type") == "text":
-                            text_c = rchunk["content"]
-                            response_chunks.append(text_c)
-                            yield format_sse_event("chunk", {"text": text_c})
-                        elif rchunk.get("type") == "structured":
-                            rs = rchunk["content"]
-                            if isinstance(rs, dict):
-                                rtool = rs.get("tool_use")
-                                if isinstance(rtool, dict) and rtool.get("name"):
-                                    yield format_sse_event("tool_use", {"name": rtool["name"]})
-                        elif rchunk.get("type") == "metadata":
-                            rmeta = rchunk.get("content", {})
-                            harness_input_tokens += rmeta.get("input_tokens", 0)
-                            harness_output_tokens += rmeta.get("output_tokens", 0)
-                        elif rchunk.get("type") == "tool_use_stop":
-                            pending_tool_stop = rchunk["content"]
-                            break
-
-            elif chunk.get("type") == "structured":
+            elif kind == "tool_use_stop":
+                holder["stop"] = chunk["content"]
+            elif kind == "metadata":
+                legs.add_metadata(chunk.get("content", {}))
+            elif kind == "structured":
                 structured = chunk["content"]
-                if isinstance(structured, dict):
-                    guardrail_evt = structured.get("guardrail")
-                    if isinstance(guardrail_evt, dict):
-                        yield format_sse_event("guardrail", sanitize_guardrail_event(guardrail_evt))
-                    tool_use = structured.get("tool_use")
-                    if isinstance(tool_use, dict) and tool_use.get("name"):
-                        yield format_sse_event("tool_use", {"name": tool_use["name"]})
-                    approval_req = structured.get("approval_request")
-                    if isinstance(approval_req, dict):
-                        yield format_sse_event("approval_request", approval_req)
-                    approval_res = structured.get("approval_resolved")
-                    if isinstance(approval_res, dict):
-                        yield format_sse_event("approval_resolved", approval_res)
-                    elicitation_req = structured.get("elicitation_request")
-                    if isinstance(elicitation_req, dict):
-                        yield format_sse_event("elicitation_request", elicitation_req)
-            elif chunk.get("type") == "metadata":
-                meta = chunk.get("content", {})
-                harness_input_tokens = meta.get("input_tokens", 0)
-                harness_output_tokens = meta.get("output_tokens", 0)
+                if not isinstance(structured, dict):
+                    continue
+                guardrail_evt = structured.get("guardrail")
+                if isinstance(guardrail_evt, dict):
+                    yield format_sse_event("guardrail", sanitize_guardrail_event(guardrail_evt))
+                limit_evt = sanitize_limit_reached(structured.get("limit_reached"))
+                if limit_evt:
+                    yield format_sse_event("limit_reached", limit_evt)
+                tool_use = structured.get("tool_use")
+                if isinstance(tool_use, dict) and tool_use.get("name"):
+                    yield format_sse_event("tool_use", {"name": tool_use["name"]})
+                approval_req = structured.get("approval_request")
+                if isinstance(approval_req, dict):
+                    yield format_sse_event("approval_request", approval_req)
+                approval_res = structured.get("approval_resolved")
+                if isinstance(approval_res, dict):
+                    yield format_sse_event("approval_resolved", approval_res)
+                elicitation_req = structured.get("elicitation_request")
+                if isinstance(elicitation_req, dict):
+                    yield format_sse_event("elicitation_request", elicitation_req)
+
+    async def _approve(call: dict[str, Any], holder: dict[str, Any]) -> AsyncGenerator[str, None]:
+        """Human confirmation for one inline call; its toolResult goes in holder."""
+        from app.routers.approvals import create_approval_request, wait_for_approval
+
+        tool_use_id = call["tool_use_id"]
+        tool_name = call.get("tool_name") or CONFIRMATION_TOOL
+        tool_input = call.get("tool_input") or {}
+        logger.info("HITL inline function called: tool=%s id=%s input=%s", tool_name, tool_use_id, json.dumps(tool_input))
+
+        request_id = create_approval_request(requester_id=session.user_id)
+        approval_event = {
+            "request_id": request_id,
+            "tool_name": tool_name,
+            **format_tool_input(tool_input),
+            "policy_name": tool_input.get("risk_level", ""),
+            "policy_type": "inline_function",
+            "approval_mode": "require_approval",
+            "timeout_seconds": 300,
+            "session_id": session_id,
+        }
+        logger.info("HITL approval_request: %s", json.dumps(approval_event))
+        yield format_sse_event("approval_request", approval_event)
+
+        decision = await wait_for_approval(request_id, timeout=300.0)
+        decision_str = decision.get("decision", "timeout")
+        decision_reason = decision.get("reason")
+        if approval_event["tool_input_truncated"] and decision_str in ("approved", "trusted"):
+            # Nobody saw all of the input, so it can't be approved.
+            decision_str = "rejected"
+            decision_reason = _TRUNCATED_DENIAL_REASON
+        logger.info(
+            "HITL approval decision: request_id=%s decision=%s decided_by=%s reason=%s",
+            request_id, decision_str, decision.get("decided_by"), decision_reason,
+        )
+        yield format_sse_event("approval_resolved", {
+            "request_id": request_id,
+            "status": decision_str,
+            "decided_by": decision.get("decided_by"),
+            "reason": decision_reason,
+        })
+        if decision_str == "approved":
+            content = json.dumps({"approved": True, "message": "User approved the action."})
+            result_status = "success"
+        else:
+            content = json.dumps({"approved": False, "message": decision_reason or "User denied the action."})
+            result_status = "error"
+        holder["result"] = {
+            "tool_use_id": tool_use_id, "tool_name": tool_name, "tool_input": tool_input,
+            "content": content, "status": result_status,
+        }
+
+    try:
+        if resume_results:
+            chunk_generator = _resume(resume_results)
+        else:
+            legs.start(prompt)
+            chunk_generator = backend.invoke(backend_ref, BackendInvokeRequest(
+                session_id=session_id,
+                prompt=prompt,
+                actor_id=actor_id,
+                access_token=access_token,
+                user_access_token=user_access_token,
+                options={
+                    "model_id": harness_model_override,
+                    "tools": invoke_tools,
+                    "provider": agent_provider,
+                    "litellm_api_key_arn": agent_litellm_api_key_arn,
+                    "litellm_api_base": agent_litellm_api_base,
+                    "additional_params": harness_additional,
+                    "guardrail_ref": harness_guardrail_ref,
+                    **run_kwargs,
+                },
+            ))
+
+        holder: dict[str, Any] = first_leg
+        while True:
+            async for sse in _drain(chunk_generator, holder):
+                yield sse
+            stop = holder.get("stop")
+            if not stop:
+                # The leg ended the turn without a tool call.
+                await asyncio.to_thread(legs.finish)
+                break
+            calls = [
+                c for c in stop.get("calls") or [stop]
+                if isinstance(c, dict) and c.get("tool_use_id") and c.get("tool_name") in inline_names
+            ]
+            logger.info("Harness stopped for %d inline call(s): %s", len(calls), [c.get("tool_name") for c in calls])
+            # The leg that asked for these tools is over.
+            await asyncio.to_thread(legs.finish, [c.get("tool_input") or {} for c in calls])
+            if not calls:
+                break
+
+            results: list[dict[str, Any]] = []
+            for call in calls:
+                if call.get("tool_name") in caller_answered:
+                    continue
+                approval: dict[str, Any] = {}
+                async for sse in _approve(call, approval):
+                    yield sse
+                results.append(approval["result"])
+
+            caller_calls = [
+                {"tool_use_id": c["tool_use_id"], "tool_name": c["tool_name"], "tool_input": c.get("tool_input") or {}}
+                for c in calls if c.get("tool_name") in caller_answered
+            ]
+            if caller_calls:
+                # The caller answers these: keep them, and any approval
+                # results from the same stop, for the resume.
+                session.pending_tool_calls = pending_state(invocation_id, caller_calls, results, run_settings or {})
+                pending_calls = public_calls(load_pending(session.pending_tool_calls))
+                db.commit()
+                yield format_sse_event("tool_call_request", {
+                    "session_id": session_id,
+                    "invocation_id": invocation_id,
+                    "tool_calls": pending_calls,
+                })
+                break
+
+            logger.info("HITL resuming harness with %d result(s)", len(results))
+            holder = {}
+            chunk_generator = _resume(results)
 
         client_done_time = time.time()
         invocation.client_done_time = client_done_time
         invocation.client_duration_ms = compute_client_duration(client_invoke_time, client_done_time)
         invocation.response_text = "".join(response_chunks) if response_chunks else None
 
-        # Use token counts from harness metadata (no heuristic needed)
-        input_tokens = harness_input_tokens
-        output_tokens = harness_output_tokens
-        if input_tokens == 0 and output_tokens == 0:
-            output_text = "".join(response_chunks) if response_chunks else ""
-            if agent_model_id:
-                input_tokens = await asyncio.to_thread(count_input_tokens, agent_model_id, prompt, agent.region)
-                output_tokens = await asyncio.to_thread(count_output_tokens, agent_model_id, output_text, agent.region)
-            else:
-                input_tokens = max(1, len(prompt) // 4)
-                output_tokens = max(1, len(output_text) // 4)
-
-        estimated_cost = None
-        if agent_model_id:
-            from app.routers.agents import DEFAULT_REGION
-            from app.services.model_catalog import get_merged_models
-            models = await asyncio.to_thread(get_merged_models, DEFAULT_REGION)
-            model_pricing = next((m for m in models if m["model_id"] == agent_model_id), None)
-            if model_pricing:
-                input_price = model_pricing.get("input_price_per_1k_tokens", 0)
-                output_price = model_pricing.get("output_price_per_1k_tokens", 0)
-                estimated_cost = round(
-                    (input_tokens / 1000 * input_price) + (output_tokens / 1000 * output_price), 6,
-                )
+        # Token usage from the harness metadata of each leg; a leg that
+        # reported none was estimated when it ended (HarnessLegTracker).
+        output_text = "".join(response_chunks) if response_chunks else ""
+        usage_result = await asyncio.to_thread(
+            finalize_usage, usage, agent_model_id, prompt, output_text, agent.region,
+        )
 
         duration_seconds = client_done_time - client_invoke_time
         compute_cpu_cost, compute_memory_cost, compute_cost = _estimate_compute_costs(duration_seconds)
 
-        invocation.input_tokens = input_tokens
-        invocation.output_tokens = output_tokens
-        invocation.estimated_cost = estimated_cost
+        apply_usage(invocation, usage_result)
         invocation.compute_cost = compute_cost
         invocation.compute_cpu_cost = compute_cpu_cost
         invocation.compute_memory_cost = compute_memory_cost
@@ -1465,9 +1725,7 @@ async def invoke_harness_agent_stream(
             "client_duration_ms": invocation.client_duration_ms,
             "cold_start_latency_ms": None,
             "agent_start_time": None,
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "estimated_cost": estimated_cost,
+            **usage_event_fields(usage_result),
             "compute_cost": compute_cost,
             "compute_cpu_cost": compute_cpu_cost,
             "compute_memory_cost": compute_memory_cost,
@@ -1476,19 +1734,33 @@ async def invoke_harness_agent_stream(
             "memory_estimated_cost": None,
             "stm_cost": None,
             "ltm_cost": None,
+            # The run is waiting for the caller's tool results (issue #97).
+            **({"stop_reason": "tool_use", "pending_tool_calls": pending_calls} if pending_calls else {}),
         })
 
+    except (asyncio.CancelledError, GeneratorExit):
+        # The client went away. If the harness never took the results, put the
+        # claimed calls back so the caller can resume again.
+        if restore_pending and not first_leg["received"]:
+            session.pending_tool_calls = restore_pending
+            db.commit()
+        raise
     except Exception as e:
-        error_detail = str(e)
-        logger.error("Harness invocation failed for agent %s session %s: %s", agent.id, session_id, error_detail)
+        logger.error("Harness invocation %s failed for agent %s session %s: %s",
+                     invocation_id, agent.id, session_id, e)
+        public_detail = public_error_message(e, reference=invocation_id)
         client_done_time = time.time()
         invocation.client_done_time = client_done_time
         invocation.client_duration_ms = compute_client_duration(client_invoke_time, client_done_time)
         invocation.status = "error"
-        invocation.error_message = error_detail
+        invocation.error_message = public_detail
         session.status = "error"
+        if restore_pending and not first_leg["received"]:
+            # The harness never took the results, so the run still waits
+            # for them: let the caller send them again.
+            session.pending_tool_calls = restore_pending
         db.commit()
-        yield format_sse_event("error", {"message": f"Invocation failed: {error_detail}"})
+        yield format_sse_event("error", {"message": f"Invocation failed: {public_detail}"})
 
 
 @router.post("/{agent_id}/invoke")
@@ -1531,6 +1803,87 @@ async def invoke_agent_endpoint(
     # place and cannot drift again.
     check_resource_group_access(agent, user, resource_label="agent")
 
+    # ---- Caller-defined tools and tool-result resumes (issue #97) ----
+    agent_config = _agent_config_json(agent)
+    resume_raw: str | None = None
+    resume_results: list[dict[str, Any]] | None = None
+    if (request_body.tools or request_body.tool_results) and agent.source != "harness":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="tools and tool_results are only available for managed agents",
+        )
+    if request_body.tool_results is not None:
+        if not request_body.session_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="tool_results needs the session_id of the run it answers",
+            )
+        sent = [f for f in RUN_SETTING_FIELDS if getattr(request_body, f) is not None]
+        if sent:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A resume continues the run with its own settings and tools; don't send: " + ", ".join(sent),
+            )
+        waiting = db.query(InvocationSession).filter(
+            InvocationSession.agent_id == agent.id,
+            InvocationSession.session_id == request_body.session_id,
+        ).first()
+        if not waiting:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session {request_body.session_id} not found for agent {agent_id}",
+            )
+        if waiting.user_id and waiting.user_id != user.username:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You cannot invoke in a session created by another user",
+            )
+        resume_raw = waiting.pending_tool_calls
+        pending = load_pending(resume_raw)
+        if not pending:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This session has no tool calls waiting for results",
+            )
+        try:
+            resume_results = match_tool_results(pending, [r.model_dump() for r in request_body.tool_results])
+        except CallerToolError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        stored = pending.get("settings") if isinstance(pending.get("settings"), dict) else {}
+        try:
+            request_body = InvokeRequest.model_validate({
+                **request_body.model_dump(),
+                **{f: stored.get(f) for f in RUN_SETTING_FIELDS},
+            })
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This session's stored run settings can't be used; start a new session",
+            ) from exc
+
+    caller_tool_defs: list[dict[str, Any]] | None = None
+    if request_body.tools:
+        if not caller_tools_enabled(agent_config):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This agent doesn't accept caller-defined tools; its owner can turn them on",
+            )
+        connector_names: list[str] = []
+        if request_body.connector_ids:
+            # Check access before reading names, so an error about a reserved
+            # name can't reveal a connector the caller can't use.
+            connector_records = db.query(McpServer).filter(McpServer.id.in_(request_body.connector_ids)).all()
+            assert_bindable(connector_records, user, resource_label="mcp server")
+            connector_names = [r.name for r in connector_records]
+        try:
+            caller_tool_defs = build_caller_tools(
+                [t.model_dump() for t in request_body.tools],
+                reserved_tool_names(agent_config, connector_names),
+                reserved_tool_prefixes(agent_config, connector_names),
+            )
+        except CallerToolError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
     # Validate runtime model_id if provided
     runtime_model_id: str | None = None
     if request_body.model_id:
@@ -1547,6 +1900,24 @@ async def invoke_agent_endpoint(
     guardrail_override = _validate_guardrail_selection(
         agent, request_body.guardrail_id, request_body.guardrail_version,
     )
+    run_limits, run_limits_clamped, run_allowed_tools = _resolve_run_settings(
+        agent, request_body, [t["name"] for t in caller_tool_defs or []],
+    )
+
+    # Pre-flight usage-limit check. Runs before creating or reusing a session,
+    # so a blocked request leaves no empty/orphaned session row behind.
+    decision = check_agent_usage_limits(db, agent, user.username, user.groups or [], runtime_model_id)
+    if decision.enforcement == "block":
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=decision.block_message(),
+        )
+    if decision.enforcement == "throttle":
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=decision.block_message(),
+            headers={"Retry-After": str(decision.retry_after or 1)},
+        )
 
     # Record client invoke time before session creation
     client_invoke_time = time.time()
@@ -1573,6 +1944,31 @@ async def invoke_agent_endpoint(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You cannot invoke in a session created by another user",
             )
+        if resume_raw is not None:
+            # Claim the pending calls, so two resumes can't both answer them.
+            claimed = db.query(InvocationSession).filter(
+                InvocationSession.session_id == session.session_id,
+                InvocationSession.pending_tool_calls == resume_raw,
+            ).update({InvocationSession.pending_tool_calls: None}, synchronize_session=False)
+            db.commit()
+            if claimed != 1:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="These tool calls were already answered",
+                )
+            db.refresh(session)
+        else:
+            waiting_calls = public_calls(load_pending(session.pending_tool_calls))
+            if waiting_calls:
+                # The harness refuses a new prompt until they're answered.
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "This session is waiting for results of tool calls ("
+                        + ", ".join(str(c["tool_use_id"]) for c in waiting_calls[:10])
+                        + "); send them as tool_results with this session_id"
+                    ),
+                )
         session.status = "pending"
         db.commit()
     else:
@@ -1583,17 +1979,26 @@ async def invoke_agent_endpoint(
             status="pending",
             created_at=datetime.utcnow(),
             user_id=user.username,
+            groups=json.dumps(user.groups or []),
         )
         db.add(session)
         db.commit()
         db.refresh(session)
 
-    # Create invocation record within the session
+    # Create invocation record within the session. The model is recorded now,
+    # not only once the stream starts, so a model- or family-targeted throttle
+    # counts this call while it runs (issue #154).
+    row_model_id = runtime_model_id or agent.get_default_model_id()
     invocation = Invocation(
         session_id=session.session_id,
         invocation_id=str(uuid.uuid4()),
         status="pending",
-        prompt_text=request_body.prompt,
+        model_id=row_model_id,
+        model_family=get_model_family(row_model_id) if row_model_id else None,
+        prompt_text=(
+            request_body.prompt if resume_results is None
+            else "Tool results: " + ", ".join(r["tool_name"] for r in resume_results)
+        ),
         created_at=datetime.utcnow(),
     )
     db.add(invocation)
@@ -1858,12 +2263,21 @@ async def invoke_agent_endpoint(
 
         stream_gen = invoke_harness_agent_stream(
             agent, session, invocation, db, client_invoke_time,
-            request_body.prompt, user.actor_id,
+            request_body.prompt if resume_results is None else "\n".join(r["content"] for r in resume_results),
+            user.actor_id,
             runtime_model_id, access_token, token_source,
             dynamic_harness_tools,
             user_access_token=user_access_token,
             delegation_mode=delegation_mode,
+            usage_warnings=decision.warnings,
             guardrail_override=guardrail_override,
+            run_limits=run_limits,
+            run_limits_clamped=run_limits_clamped,
+            allowed_tools=run_allowed_tools,
+            caller_tools=caller_tool_defs,
+            resume_results=resume_results,
+            run_settings=request_body.model_dump(include=set(RUN_SETTING_FIELDS)),
+            restore_pending=resume_raw,
         )
     else:
         stream_gen = invoke_agent_stream(
@@ -1875,7 +2289,10 @@ async def invoke_agent_endpoint(
             supports_elicitation=has_elicitation_connector,
             user_access_token=user_access_token,
             delegation_mode=delegation_mode,
+            usage_warnings=decision.warnings,
             guardrail_override=guardrail_override,
+            run_limits=run_limits,
+            run_limits_clamped=run_limits_clamped,
         )
 
     return StreamingResponse(
@@ -1972,6 +2389,18 @@ async def invoke_agent_websocket(
 
         region = agent.region or os.environ.get("AWS_REGION", "us-east-1")
 
+        # The runtime identity is the caller's, never a client-supplied value.
+        # The runtime keys memory and per-user secret paths
+        # (loom/mcp/.../{actor_id}) on it, so letting the client choose it let
+        # one user act as a colleague. The HTTP route already uses
+        # user.actor_id.
+        actor_id = user.actor_id
+        # Sessions this socket started. A client-supplied session_id must be
+        # one of these, or a stored session this caller may continue (same
+        # owner rule as HTTP invoke); otherwise a user could resume a
+        # colleague's runtime session and its context.
+        socket_sessions: set[str] = set()
+
         data = first_message
         while True:
             msg_type = data.get("type", "prompt")
@@ -1982,8 +2411,21 @@ async def invoke_agent_websocket(
 
             prompt = data.get("prompt", "")
             qualifier = data.get("qualifier", "DEFAULT")
-            session_id = data.get("session_id") or str(uuid.uuid4())
-            actor_id = data.get("actor_id", "loom-agent")
+            requested_session = data.get("session_id")
+            if requested_session and requested_session not in socket_sessions:
+                stored = db.query(InvocationSession).filter(
+                    InvocationSession.agent_id == agent.id,
+                    InvocationSession.session_id == requested_session,
+                ).first()
+                if stored is None or (stored.user_id and stored.user_id != user.username):
+                    await websocket.send_json({
+                        "type": "error",
+                        "content": "You cannot invoke in a session you did not start",
+                    })
+                    data = await websocket.receive_json()
+                    continue
+            session_id = requested_session or str(uuid.uuid4())
+            socket_sessions.add(session_id)
 
             # Resolve dynamic MCP servers for elicitation
             connector_ids = data.get("connector_ids")
@@ -2006,6 +2448,28 @@ async def invoke_agent_websocket(
             # resolution chain (manual token / credential ID / linked user).
             access_token = data.get("bearer_token")
 
+            # Pre-flight usage-limit check, as on the HTTP route.
+            ws_decision = check_agent_usage_limits(
+                db, agent, user.username, user.groups or [], data.get("model_id") or None,
+            )
+            if ws_decision.enforcement == "block":
+                # Close rather than wait for another prompt: the limit won't
+                # clear by resending.
+                await websocket.send_json({"type": "error", "content": ws_decision.block_message()})
+                await websocket.close(code=1008)
+                return
+            if ws_decision.throttle_active:
+                # This path records no invocation rows, so its calls can't be
+                # counted against a throttle's rate (issue #154). Refuse while
+                # one applies rather than let it bypass the rate.
+                await websocket.send_json({
+                    "type": "error",
+                    "content": ("A throttling usage limit applies, and WebSocket invocations can't be "
+                                "counted against it. Invoke over HTTP instead."),
+                })
+                await websocket.close(code=1008)
+                return
+
             try:
                 ws_guardrail = _validate_guardrail_selection(
                     agent, data.get("guardrail_id"), data.get("guardrail_version"),
@@ -2026,7 +2490,10 @@ async def invoke_agent_websocket(
                 data = await websocket.receive_json()
                 continue
 
-            await websocket.send_json({"type": "session_start", "session_id": session_id})
+            session_start_msg: dict[str, Any] = {"type": "session_start", "session_id": session_id}
+            if ws_decision.warnings:
+                session_start_msg["usage_warnings"] = ws_decision.warnings
+            await websocket.send_json(session_start_msg)
 
             gen = invoke_agent_ws(
                 arn=agent.arn,
@@ -2059,8 +2526,11 @@ async def invoke_agent_websocket(
             except StopAsyncIteration:
                 pass
             except Exception as e:
-                logger.error("WebSocket invocation error: %s", e)
-                await websocket.send_json({"type": "error", "content": str(e)})
+                logger.error("WebSocket invocation error (session %s): %s", session_id, e)
+                await websocket.send_json({
+                    "type": "error",
+                    "content": public_error_message(e, reference=session_id),
+                })
 
             # The first frame was consumed for authentication, so the loop
             # reads the next one here rather than at the top.
@@ -2122,7 +2592,7 @@ def get_agent_token(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to get token from Cognito: {str(e)}",
+            detail=caller_error_detail(e, "Failed to get token from Cognito", logger),
         )
 
 

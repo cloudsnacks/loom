@@ -7,7 +7,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
@@ -55,7 +55,6 @@ from app.services.deployment import (
     get_runtime,
     get_runtime_endpoint,
     MAX_ENV_VARS_TOTAL_BYTES,
-    MAX_SYSTEM_PROMPT_BYTES,
 )
 from app.services.iam import (
     list_agentcore_roles,
@@ -77,6 +76,18 @@ from app.services.bedrock_invocation import (
     invoke_model as invoke_bedrock_model,
 )
 from app.services.secrets import store_secret, get_secret, delete_secret
+from app.services.caller_tools import caller_tools_enabled
+from app.services.run_limits import (
+    CONFIRMATION_TOOL,
+    RunLimits,
+    ceilings_from_config,
+    default_ceilings,
+    resolve_ceilings,
+    validate_allowed_tools,
+    validate_owner_limits,
+    with_required_tools,
+)
+from app.services.redaction import caller_error_detail, public_error_message
 from app.services.guardrails import (
     GuardrailError,
     GuardrailSelection,
@@ -160,6 +171,19 @@ class AgentDeployRequest(BaseModel):
     tags: dict[str, str] | None = Field(None, description="Build-time tag values")
 
 
+class PromptCacheSelection(BaseModel):
+    """Opt-in Bedrock prompt caching for a custom agent (issue #94)."""
+    enabled: bool = Field(default=False, description="Cache the system prompt, tools and conversation")
+    ttl: Literal["5m", "1h"] = Field(default="5m", description="Cache entry lifetime (1h needs a model that supports it)")
+
+
+class RunLimitsSelection(BaseModel):
+    """The owner's per-run ceilings (issue #97). Unset fields use Loom defaults."""
+    max_iterations: int | None = Field(None, ge=1, description="Model calls (agent loop iterations) per invocation")
+    timeout_seconds: int | None = Field(None, ge=1, description="Wall-clock time per invocation")
+    max_output_tokens: int | None = Field(None, ge=1, description="Output tokens across all model calls of an invocation")
+
+
 class AgentCreateRequest(BaseModel):
     """Unified request model that accepts register, deploy, or harness payloads."""
     source: str = Field(default="register", description="Creation mode: 'register', 'deploy', or 'harness'")
@@ -203,6 +227,8 @@ class AgentCreateRequest(BaseModel):
     code_interpreter_region: str = Field(default="", description="AWS region for Code Interpreter (empty = agent region)")
     code_interpreter_network_mode: str = Field(default="SANDBOX", description="Code Interpreter network mode: PUBLIC, SANDBOX, or VPC")
     code_interpreter_role_id: int | None = Field(None, description="Managed role ID for Code Interpreter execution role")
+    browser_enabled: bool = Field(default=False, description="Enable the AgentCore Browser tool (issue #97); Loom creates the agent's own browser")
+    browser_network_mode: Literal["PUBLIC", "VPC"] = Field(default="PUBLIC", description="Browser network mode; VPC runs it in the agent's subnets and security groups")
     tags: dict[str, str] | None = Field(None, description="Build-time tag values")
     # Harness-specific fields
     harness_tools: list[dict[str, Any]] | None = Field(None, description="Harness tool configurations")
@@ -210,6 +236,10 @@ class AgentCreateRequest(BaseModel):
     harness_max_tokens: int | None = Field(None, description="Max tokens for model output")
     # Guardrail selection (issue #17) — omitted means inherit the global default
     guardrail: GuardrailSelection | None = Field(None, description="Bedrock guardrail selection: inherit the default, custom, or none")
+    prompt_cache: PromptCacheSelection | None = Field(None, description="Bedrock prompt caching (custom agents, bedrock provider)")
+    run_limits: RunLimitsSelection | None = Field(None, description="Per-run ceilings a caller can only lower (issue #97)")
+    allowed_tools: list[str] | None = Field(None, description="Managed agents only: harness allowedTools (tool names or '*', '@builtin', '@server', '@server/tool'); omit for all tools")
+    caller_tools_enabled: bool = Field(default=False, description="Managed agents only: let callers add their own inline functions to a run (issue #97)")
 
 
 class AgentResponse(BaseModel):
@@ -244,6 +274,8 @@ class AgentResponse(BaseModel):
     base_url: str | None = None
     deployed_at: str | None = None
     harness_id: str | None = None
+    # False when the agent doesn't report token usage, so usage limits skip it.
+    usage_tracked: bool = False
     registry_record_id: str | None = None
     registry_status: str | None = None
     registered_at: str | None
@@ -255,6 +287,9 @@ class AgentResponse(BaseModel):
     a2a_names: list[str] = []
     code_interpreter_id: str | None = None
     code_interpreter_status: str | None = None
+    browser_id: str | None = None
+    browser_enabled: bool = False
+    caller_tools_enabled: bool = False
     status_reason: str | None = None
     # Guardrails (issue #17): `guardrail` is what was baked into the agent at
     # its last deploy; drift means an inheriting agent is behind the default.
@@ -265,6 +300,12 @@ class AgentResponse(BaseModel):
     # {"fetched_at", "guardrails": [primary, *alternates]}
     guardrail_details: dict[str, Any] | None = None
     guardrail_supported: dict[str, bool] = Field(default_factory=lambda: {"enforce": False, "monitor": False})
+    # The prompt_cache block baked into AGENT_CONFIG_JSON, or None when off.
+    prompt_cache: dict[str, Any] | None = None
+    # Effective per-run ceilings (issue #97); null fields mean no limit.
+    run_limits: dict[str, int | None] | None = None
+    # Managed agents: the harness allowedTools list, or None for all tools.
+    allowed_tools: list[str] | None = None
 
 
 class ConfigEntryResponse(BaseModel):
@@ -316,7 +357,9 @@ def derive_log_group(runtime_id: str, qualifier: str) -> str:
     return f"/aws/bedrock-agentcore/runtimes/{runtime_id}-{qualifier}"
 
 
-def _store_provider_api_key(agent_id: int, agent_name: str, provider: str, api_key: str, region: str) -> str:
+def _store_provider_api_key(
+    agent_id: int, agent_name: str, provider: str, api_key: str, region: str, group: str | None,
+) -> str:
     """Store a non-Bedrock provider's API key in Secrets Manager and return its ARN.
 
     The secret name is prefixed with the agent's name (not just its numeric
@@ -325,6 +368,11 @@ def _store_provider_api_key(agent_id: int, agent_name: str, provider: str, api_k
     shared role (e.g. "loom-role-demo") read the secrets of any agent whose
     name starts with that same prefix. The trailing agent_id keeps the name
     unique across agents that share a prefix.
+
+    The name prefix alone isn't a group boundary: another group's agent named
+    "demo_x" falls under "loom-role-demo"'s wildcard. So the secret also
+    carries the agent's loom:group, and the role only reads secrets tagged
+    with its own group.
     """
     secret_name = f"loom/agents/{agent_name}-{agent_id}/llm-provider-api-key"
     return store_secret(
@@ -332,7 +380,158 @@ def _store_provider_api_key(agent_id: int, agent_name: str, provider: str, api_k
         secret_value=api_key,
         region=region,
         description=f"LLM provider ({provider}) API key for Loom agent {agent_id}",
+        tags={"loom:group": group} if group else None,
     )
+
+
+def _upsert_config_entry(
+    db: Session, agent_id: int, key: str, value: str, *, is_secret: bool, source: str,
+) -> None:
+    """Set one of an agent's config entries, adding it if it isn't there."""
+    entry = db.query(ConfigEntry).filter(ConfigEntry.agent_id == agent_id, ConfigEntry.key == key).first()
+    if entry:
+        entry.value = value
+        entry.is_secret = is_secret
+        entry.source = source
+    else:
+        db.add(ConfigEntry(agent_id=agent_id, key=key, value=value, is_secret=is_secret, source=source))
+
+
+def _stored_agent_config(agent: Agent) -> dict[str, Any]:
+    """The agent's AGENT_CONFIG_JSON as a dict, or {} when absent or unreadable."""
+    for entry in agent.config_entries:
+        if entry.key == "AGENT_CONFIG_JSON":
+            try:
+                config = json.loads(entry.value)
+            except (json.JSONDecodeError, TypeError):
+                return {}
+            return config if isinstance(config, dict) else {}
+    return {}
+
+
+def _store_cognito_client(agent: Agent, request: "AgentCreateRequest", region: str, db: Session) -> None:
+    """Record the Cognito app client used for M2M tokens at invoke time.
+
+    The client secret goes to Secrets Manager under the agent's namespace,
+    where agent deletion finds and removes it.
+    """
+    if not request.authorizer_client_id:
+        return
+    _upsert_config_entry(
+        db, agent.id, "COGNITO_CLIENT_ID", request.authorizer_client_id, is_secret=False, source="env_var",
+    )
+    if request.authorizer_client_secret:
+        secret_arn = store_secret(
+            name=f"loom/agents/{agent.id}/cognito-client-secret",
+            secret_value=request.authorizer_client_secret,
+            region=region,
+            description=f"Cognito client secret for Loom agent {agent.id} (client_id: {request.authorizer_client_id})",
+        )
+        _upsert_config_entry(
+            db, agent.id, "COGNITO_CLIENT_SECRET_ARN", secret_arn, is_secret=True, source="secrets_manager",
+        )
+
+
+def _redeploy_provider(request: "AgentCreateRequest", stored_config: dict[str, Any]) -> str:
+    """The provider a redeployed custom agent runs with (issue #147).
+
+    The request's provider when it names one, otherwise the agent's stored
+    provider: ``provider`` defaults to bedrock, so an API caller that leaves
+    it out would otherwise move the agent onto Bedrock.
+    """
+    if "provider" in request.model_fields_set and request.provider:
+        return request.provider.lower()
+    return (stored_config.get("provider") or "bedrock").lower()
+
+
+def _validate_redeploy_provider(
+    provider: str, request: "AgentCreateRequest", stored_config: dict[str, Any], db: Session,
+) -> None:
+    """Create-time provider checks, except that a key already stored for the
+    same provider stands in for ``api_key``."""
+    if provider not in SUPPORTED_PROVIDER_IDS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported provider '{provider}'. Must be one of: {sorted(SUPPORTED_PROVIDER_IDS)}"
+        )
+    if provider == "litellm":
+        from app.services.litellm import get_agent_base_url
+        if not get_agent_base_url(db) and not os.getenv("LOOM_LITELLM_PROXY_BASE_URL"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="LiteLLM is not configured — set it up in Settings → Models first"
+            )
+    elif provider != "bedrock" and not request.api_key:
+        same_provider = (stored_config.get("provider") or "bedrock").lower() == provider
+        if not (same_provider and stored_config.get("api_key_secret_arn")):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Field 'api_key' is required for provider '{provider}'"
+            )
+
+
+def _revoke_litellm_key(agent: Agent, db: Session) -> None:
+    """Revoke the agent's LiteLLM virtual key and forget its alias."""
+    entry = db.query(ConfigEntry).filter(
+        ConfigEntry.agent_id == agent.id, ConfigEntry.key == "LITELLM_VIRTUAL_KEY_ALIAS"
+    ).first()
+    if not entry:
+        return
+    if entry.value == f"loom-agent-{agent.id}":
+        from app.services.litellm import revoke_virtual_key
+        revoke_virtual_key(entry.value, db)
+    else:
+        logger.warning("Skipping revoke of LiteLLM key alias: not owned by agent %s", agent.id)
+    db.delete(entry)
+
+
+def _redeploy_provider_credentials(
+    agent: Agent,
+    request: "AgentCreateRequest",
+    provider: str,
+    stored_config: dict[str, Any],
+    region: str,
+    db: Session,
+) -> tuple[str, str]:
+    """``base_url`` and ``api_key_secret_arn`` for a redeployed custom agent.
+
+    Mirrors the create path (issue #147). LiteLLM gets the Settings-managed
+    connection and a fresh virtual key scoped to the new allowed models.
+    Other providers take a newly supplied key, or keep the stored one when
+    the provider hasn't changed. An agent leaving LiteLLM has its key revoked.
+    """
+    same_provider = (stored_config.get("provider") or "bedrock").lower() == provider
+    stored_base_url = (stored_config.get("base_url") or "") if same_provider else ""
+    stored_secret_arn = (stored_config.get("api_key_secret_arn") or "") if same_provider else ""
+    group = agent.get_tags().get("loom:group")
+
+    if provider != "litellm":
+        _revoke_litellm_key(agent, db)
+    if provider == "bedrock":
+        return "", ""
+
+    if provider == "litellm":
+        # As on create: never take a client-supplied key for LiteLLM.
+        from app.services.litellm import get_agent_base_url, vend_virtual_key
+        base_url = get_agent_base_url(db) or stored_base_url or request.base_url or ""
+        allowed_ids = request.allowed_model_ids or [request.model_id]
+        virtual_key = vend_virtual_key(agent.id, agent.name, allowed_ids, db)
+        if not virtual_key:
+            logger.warning("Could not vend a LiteLLM virtual key for agent %s; keeping the stored key", agent.id)
+            return base_url, stored_secret_arn
+        secret_arn = _store_provider_api_key(agent.id, agent.name, provider, virtual_key, region, group)
+        _upsert_config_entry(
+            db, agent.id, "LITELLM_VIRTUAL_KEY_ALIAS", f"loom-agent-{agent.id}", is_secret=False, source="litellm",
+        )
+    elif request.api_key:
+        base_url = request.base_url or stored_base_url
+        secret_arn = _store_provider_api_key(agent.id, agent.name, provider, request.api_key, region, group)
+    else:
+        return request.base_url or stored_base_url, stored_secret_arn
+    _upsert_config_entry(
+        db, agent.id, "LLM_PROVIDER_API_KEY_SECRET_ARN", secret_arn, is_secret=True, source="secrets_manager",
+    )
+    return base_url, secret_arn
 
 
 def compute_active_session_count(agent_id: int, db: Session) -> int:
@@ -491,6 +690,8 @@ def _agent_response(agent: Agent, db: Session) -> AgentResponse:
     ).filter(InvocationSession.agent_id == agent.id)
     total_input = base_q.with_entities(func.sum(Invocation.input_tokens)).scalar() or 0
     total_output = base_q.with_entities(func.sum(Invocation.output_tokens)).scalar() or 0
+    total_cache_read = base_q.with_entities(func.sum(Invocation.cache_read_input_tokens)).scalar() or 0
+    total_cache_write = base_q.with_entities(func.sum(Invocation.cache_write_input_tokens)).scalar() or 0
     total_est = base_q.with_entities(func.sum(Invocation.estimated_cost)).scalar() or 0.0
     total_idle_mem = base_q.with_entities(func.sum(Invocation.idle_memory_cost)).scalar() or 0.0
     total_stm = base_q.with_entities(func.sum(Invocation.stm_cost)).scalar() or 0.0
@@ -556,10 +757,22 @@ def _agent_response(agent: Agent, db: Session) -> AgentResponse:
     result.guardrail_details = agent.get_guardrail_details() if guardrail_block else None
     result.guardrail_supported = supported_modes(agent.source, provider)
     result.guardrail_drift = compute_drift(db, agent.guardrail_selection, guardrail_block, agent.source, provider)
+    result.prompt_cache = prompt_cache_block_from_config_json(
+        next((e.value for e in agent.config_entries if e.key == "AGENT_CONFIG_JSON"), None)
+    )
+    result.browser_enabled = bool(agent.browser_id)
+    stored_config = _stored_agent_config(agent)
+    if agent.source in ("deploy", "harness") and stored_config:
+        result.run_limits = ceilings_from_config(stored_config).to_dict()
+        stored_tools = stored_config.get("allowed_tools")
+        result.allowed_tools = stored_tools if agent.source == "harness" and isinstance(stored_tools, list) else None
+        result.caller_tools_enabled = agent.source == "harness" and caller_tools_enabled(stored_config)
     if inv_count > 0 and grand_total > 0:
         result.cost_summary = {
             "total_input_tokens": total_input,
             "total_output_tokens": total_output,
+            "total_cache_read_input_tokens": total_cache_read,
+            "total_cache_write_input_tokens": total_cache_write,
             "total_model_cost": round(total_est, 6),
             "total_runtime_cost": round(rt_total, 6),
             "total_memory_cost": round(mem_total, 6),
@@ -666,6 +879,124 @@ def _resolve_guardrail_or_422(
     except GuardrailError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     return selection, block, details
+
+
+def _prompt_cache_block_or_422(request: AgentCreateRequest, source: str, provider: str | None) -> dict[str, Any] | None:
+    """The AGENT_CONFIG_JSON ``prompt_cache`` block for a request, or None.
+
+    Caching is placed by the agent runtimes' Bedrock model clients (Strands
+    ``CacheConfig``, LiteLLM cache points for ADK), so it is refused for
+    other providers rather than silently doing nothing. Managed agents need
+    no setting: the AgentCore harness caches the system prompt, tools and
+    conversation on every model call by itself (verified live, issue #94),
+    and its API has no caching control to pass a TTL to.
+    """
+    selection = request.prompt_cache
+    if selection is None or not selection.enabled:
+        return None
+    if source != "deploy":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "Managed agents cache prompts automatically (AgentCore caches the system prompt, "
+                "tools and conversation), so there is no prompt_cache setting to turn on"
+            ),
+        )
+    if (provider or "bedrock").lower() != "bedrock":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Prompt caching is only available with the bedrock provider",
+        )
+    return {"enabled": True, "ttl": selection.ttl}
+
+
+def _run_limits_or_422(request: AgentCreateRequest) -> RunLimits:
+    """The effective ceilings to bake into a deployed agent (issue #97).
+
+    The owner's values win, then the legacy ``harness_max_iterations``
+    field, then Loom defaults.
+    """
+    selection = request.run_limits
+    owner = RunLimits(
+        max_iterations=(selection.max_iterations if selection else None) or request.harness_max_iterations,
+        timeout_seconds=selection.timeout_seconds if selection else None,
+        max_output_tokens=selection.max_output_tokens if selection else None,
+    )
+    try:
+        validate_owner_limits(owner)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    return resolve_ceilings(owner)
+
+
+def _allowed_tools_or_422(request: AgentCreateRequest, source: str) -> list[str] | None:
+    """The validated ``allowed_tools`` list, or None for all tools.
+
+    It's the harness's allowedTools, so custom agents refuse it rather than
+    silently ignoring it: their tools are exactly what they're deployed with.
+    """
+    if request.allowed_tools is None:
+        return None
+    if source != "harness":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="allowed_tools is only available for managed agents",
+        )
+    try:
+        return validate_allowed_tools(request.allowed_tools)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+def _redeploy_run_limits(request: AgentCreateRequest, stored_config: dict[str, Any]) -> RunLimits:
+    """Redeploy ceilings: the request's, or the stored ones when it sends none.
+
+    As with the provider (issue #147), a redeploy keeps what it doesn't
+    rewrite, so a client that omits ``run_limits`` doesn't reset the owner's
+    ceilings to the defaults. Sending ``run_limits: null`` resets them.
+    """
+    if "run_limits" not in request.model_fields_set and request.harness_max_iterations is None:
+        return ceilings_from_config(stored_config)
+    return _run_limits_or_422(request)
+
+
+def _redeploy_allowed_tools(
+    request: AgentCreateRequest, source: str, stored_config: dict[str, Any],
+) -> list[str] | None:
+    """Redeploy allowed tools: the request's, or the stored list when it sends none.
+
+    Omitting the field must not widen a managed agent back to every tool;
+    ``allowed_tools: null`` does that explicitly.
+    """
+    if "allowed_tools" not in request.model_fields_set:
+        stored = stored_config.get("allowed_tools")
+        return validate_allowed_tools(stored) if source == "harness" and isinstance(stored, list) and stored else None
+    return _allowed_tools_or_422(request, source)
+
+
+def _harness_allowed_tools(allowed_tools: list[str] | None, deploy_tools: list[dict[str, Any]] | None) -> list[str] | None:
+    """The allowedTools to send for a harness, with user_confirmation kept.
+
+    When the agent has the human-confirmation tool, leaving it out of
+    allowedTools would stop approvals from happening without any error.
+    """
+    has_confirmation = any(
+        isinstance(t, dict) and t.get("name") == CONFIRMATION_TOOL for t in deploy_tools or []
+    )
+    return with_required_tools(allowed_tools, [CONFIRMATION_TOOL] if has_confirmation else [])
+
+
+def prompt_cache_block_from_config_json(config_json: str | None) -> dict[str, Any] | None:
+    """The enabled ``prompt_cache`` block of an AGENT_CONFIG_JSON value, or None."""
+    if not config_json:
+        return None
+    try:
+        block = json.loads(config_json).get("prompt_cache")
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        return None
+    if not isinstance(block, dict) or not block.get("enabled"):
+        return None
+    return {"enabled": True, "ttl": block.get("ttl") or "5m"}
 
 
 def _resolve_tags(
@@ -880,33 +1211,6 @@ def _get_attached_skill_prompt_text(agent_id: int, db: Session) -> str:
     return _SKILLS_HEADING + "\n\n" + "\n\n---\n\n".join(sections)
 
 
-def _validate_system_prompt_size(request: AgentCreateRequest) -> None:
-    """Fail fast, before any AWS work, if the user-authored system prompt
-    alone is big enough to risk blowing CreateAgentRuntime/UpdateAgentRuntime's
-    V2 environmentVariables payload cap — see MAX_SYSTEM_PROMPT_BYTES.
-
-    Deliberately checks only agent_description/behavioral_guidelines/
-    output_expectations (what the deploy form's prompt field controls), not
-    the final system_prompt after skill content is folded in — a large
-    attached skill is expected and already handled by baking the config into
-    the artifact, not by blocking the deploy.
-    """
-    total = (
-        len(_strip_generated_prompt_parts(request.agent_description or "").encode("utf-8"))
-        + len((request.behavioral_guidelines or "").encode("utf-8"))
-        + len((request.output_expectations or "").encode("utf-8"))
-    )
-    if total > MAX_SYSTEM_PROMPT_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"System prompt is too large ({total} bytes, limit {MAX_SYSTEM_PROMPT_BYTES}). "
-                "AgentCore Runtime V2 caps the total environmentVariables payload at 1536 bytes, "
-                "and the prompt shares that budget with fixed config and integrations. Shorten it and try again."
-            ),
-        )
-
-
 _CODE_INTERPRETER_PROMPT = (
     "You have a sandboxed code interpreter available. Run code via "
     "the `shell` tool (e.g. write a script and run `python3 script.py`) "
@@ -1085,7 +1389,10 @@ def invoke_model_test(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except Exception as e:
         logger.exception("Model invoke-test failed for %s", request.model_id)
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Model invocation failed: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=caller_error_detail(e, "Model invocation failed", logger),
+        )
 
     return ModelInvokeTestResponse(
         model_id=request.model_id,
@@ -1127,6 +1434,8 @@ def get_defaults(user: UserInfo = Depends(require_scopes("agent:read"))) -> dict
         "idle_timeout_seconds": int(os.getenv("LOOM_SESSION_IDLE_TIMEOUT_SECONDS", "300")),
         "max_lifetime_seconds": int(os.getenv("LOOM_SESSION_MAX_LIFETIME_SECONDS", "3600")),
         "region": DEFAULT_REGION,
+        # Ceilings an agent gets for the run limits its owner leaves unset (issue #97).
+        "run_limits": default_ceilings().to_dict(),
     }
 
 
@@ -1202,7 +1511,7 @@ def _register_agent(request: AgentCreateRequest, db: Session, user: UserInfo) ->
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to describe runtime: {str(e)}"
+            detail=caller_error_detail(e, "Failed to describe runtime", logger)
         )
 
     try:
@@ -1319,7 +1628,6 @@ def _deploy_agent(request: AgentCreateRequest, db: Session, background_tasks: Ba
     heavy work (credential providers, IAM role, artifact build, runtime creation)
     as a background task so the API returns immediately.
     """
-    _validate_system_prompt_size(request)
     if not request.name:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1338,6 +1646,11 @@ def _deploy_agent(request: AgentCreateRequest, db: Session, background_tasks: Ba
             detail=f"Unsupported provider '{provider}'. Must be one of: {sorted(SUPPORTED_PROVIDER_IDS)}"
         )
     guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "deploy", provider, db)
+    prompt_cache_block = _prompt_cache_block_or_422(request, "deploy", provider)
+    run_limits_block = _run_limits_or_422(request).to_dict()
+    _allowed_tools_or_422(request, "deploy")
+    _browser_or_422(request)
+    _caller_tools_or_400(request, "deploy")
     if provider == "litellm":
         from app.services.litellm import get_agent_base_url
         if not get_agent_base_url(db) and not os.getenv("LOOM_LITELLM_PROXY_BASE_URL"):
@@ -1629,6 +1942,8 @@ def _deploy_agent(request: AgentCreateRequest, db: Session, background_tasks: Ba
         region=region,
         account_id=account_id,
         guardrail_block=guardrail_block,
+        prompt_cache_block=prompt_cache_block,
+        run_limits_block=run_limits_block,
     )
 
     return response_data
@@ -1647,6 +1962,8 @@ def _deploy_agent_background(
     region: str,
     account_id: str,
     guardrail_block: dict[str, Any] | None = None,
+    prompt_cache_block: dict[str, Any] | None = None,
+    run_limits_block: dict[str, int | None] | None = None,
 ) -> None:
     """Background task that performs the actual deployment steps.
 
@@ -1858,7 +2175,7 @@ def _deploy_agent_background(
         except Exception as e:
             agent.deployment_status = "failed"
             agent.status = "FAILED"
-            agent.status_reason = f"Artifact build failed: {e}"[:1000]
+            agent.status_reason = caller_error_detail(e, "Artifact build failed", logger)[:1000]
             db.commit()
             if ci_future is not None:
                 ci_future.cancel()
@@ -1896,6 +2213,20 @@ def _deploy_agent_background(
                 if ci_executor is not None:
                     ci_executor.shutdown(wait=False)
 
+        if request.browser_enabled:
+            agent.deployment_status = "creating_browser"
+            db.commit()
+            try:
+                browser_id, _browser_arn = _sync_browser_resource(agent, db, region, _browser_spec(request, db))
+            except Exception as e:
+                agent.deployment_status = "failed"
+                agent.status = "FAILED"
+                agent.status_reason = caller_error_detail(e, "Browser creation failed", logger)[:1000]
+                db.commit()
+                logger.error("Failed to create browser for agent %s: %s", agent.id, e)
+                return
+            integrations_config["browser"] = _browser_integration(browser_id, region, request.browser_network_mode)
+
         agent.deployment_status = "building_artifact"
         db.commit()
 
@@ -1912,7 +2243,7 @@ def _deploy_agent_background(
             allowed_ids = request.allowed_model_ids or [request.model_id]
             virtual_key = vend_virtual_key(agent.id, request.name, allowed_ids, db)
             if virtual_key:
-                api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, provider, virtual_key, region)
+                api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, provider, virtual_key, region, agent.get_tags().get("loom:group"))
                 db.add(ConfigEntry(
                     agent_id=agent.id,
                     key="LLM_PROVIDER_API_KEY_SECRET_ARN",
@@ -1929,7 +2260,7 @@ def _deploy_agent_background(
                 ))
                 db.commit()
         elif provider != "bedrock" and request.api_key:
-            api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, provider, request.api_key, region)
+            api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, provider, request.api_key, region, agent.get_tags().get("loom:group"))
             db.add(ConfigEntry(
                 agent_id=agent.id,
                 key="LLM_PROVIDER_API_KEY_SECRET_ARN",
@@ -1948,6 +2279,8 @@ def _deploy_agent_background(
             "api_key_secret_arn": api_key_secret_arn,
             "integrations": integrations_config,
             "guardrail": guardrail_block,
+            "prompt_cache": prompt_cache_block,
+            "run_limits": run_limits_block or resolve_ceilings(None).to_dict(),
         })
         env_vars = {
             "AGENT_CONFIG_JSON": config_json,
@@ -1959,10 +2292,9 @@ def _deploy_agent_background(
         }
         # env_vars (above) is persisted to ConfigEntry as Loom's own record of
         # this agent's config — runtime_env_vars is what actually goes to
-        # CreateAgentRuntime, which (on V2, the default platform version) caps
-        # the *total* environmentVariables payload at 1536 bytes; swap the
-        # inline JSON for a baked-artifact file path when it's too large
-        # (see _config_json_env_var).
+        # CreateAgentRuntime, which caps the *total* environmentVariables
+        # payload at 4000 bytes; swap the inline JSON for a baked-artifact
+        # file path when it's too large (see _config_json_env_var).
         runtime_env_vars = {k: v for k, v in env_vars.items() if k != "AGENT_CONFIG_JSON"}
         runtime_env_vars.update(_config_json_env_var(config_json, runtime_env_vars, artifact_bucket, artifact_key, region))
 
@@ -2089,29 +2421,7 @@ def _deploy_agent_background(
                 })
 
                 # Store Cognito client credentials for token retrieval
-                if request.authorizer_client_id:
-                    db.add(ConfigEntry(
-                        agent_id=agent.id,
-                        key="COGNITO_CLIENT_ID",
-                        value=request.authorizer_client_id,
-                        is_secret=False,
-                        source="env_var",
-                    ))
-                if request.authorizer_client_id and request.authorizer_client_secret:
-                    secret_name = f"loom/agents/{agent.id}/cognito-client-secret"
-                    secret_arn = store_secret(
-                        name=secret_name,
-                        secret_value=request.authorizer_client_secret,
-                        region=region,
-                        description=f"Cognito client secret for Loom agent {agent.id} (client_id: {request.authorizer_client_id})",
-                    )
-                    db.add(ConfigEntry(
-                        agent_id=agent.id,
-                        key="COGNITO_CLIENT_SECRET_ARN",
-                        value=secret_arn,
-                        is_secret=True,
-                        source="secrets_manager",
-                    ))
+                _store_cognito_client(agent, request, region, db)
 
             db.commit()
         except Exception as e:
@@ -2147,6 +2457,10 @@ def _update_deploy_agent_background(
     region: str,
     account_id: str,
     guardrail_block: dict[str, Any] | None = None,
+    prompt_cache_block: dict[str, Any] | None = None,
+    provider: str = "bedrock",
+    stored_config: dict[str, Any] | None = None,
+    run_limits_block: dict[str, int | None] | None = None,
 ) -> None:
     """Background task that updates an existing deploy-type agent runtime in-place.
 
@@ -2309,6 +2623,20 @@ def _update_deploy_agent_background(
                     ci_config["execution_role_arn"] = ci_role.role_arn
             integrations_config["code_interpreter"] = ci_config
 
+        if request.browser_enabled or agent.browser_id:
+            try:
+                browser_id, _browser_arn = _sync_browser_resource(
+                    agent, db, region, _browser_spec(request, db, _stored_agent_config(agent)),
+                )
+            except Exception as e:
+                agent.deployment_status = "failed"
+                agent.status_reason = caller_error_detail(e, "Browser creation failed", logger)[:1000]
+                db.commit()
+                logger.error("Failed to create browser for agent %s: %s", agent.id, e)
+                return
+            if browser_id:
+                integrations_config["browser"] = _browser_integration(browser_id, region, request.browser_network_mode)
+
         # --- Step 2: Rebuild artifact ---
         agent.deployment_status = "building_artifact"
         db.commit()
@@ -2320,17 +2648,25 @@ def _update_deploy_agent_background(
         except Exception as e:
             agent.deployment_status = "failed"
             agent.status = "FAILED"
-            agent.status_reason = f"Artifact build failed: {e}"[:1000]
+            agent.status_reason = caller_error_detail(e, "Artifact build failed", logger)[:1000]
             db.commit()
             logger.error("Failed to build artifact for agent %s: %s", agent.id, e)
             return
 
+        agent_base_url, api_key_secret_arn = _redeploy_provider_credentials(
+            agent, request, provider, stored_config or {}, region, db,
+        )
         config_json = json.dumps({
             "system_prompt": system_prompt,
             "model_id": request.model_id,
             "max_tokens": model_max_tokens,
+            "provider": provider,
+            "base_url": agent_base_url,
+            "api_key_secret_arn": api_key_secret_arn,
             "integrations": integrations_config,
             "guardrail": guardrail_block,
+            "prompt_cache": prompt_cache_block,
+            "run_limits": run_limits_block or resolve_ceilings(None).to_dict(),
         })
         env_vars = {
             "AGENT_CONFIG_JSON": config_json,
@@ -2343,16 +2679,11 @@ def _update_deploy_agent_background(
         runtime_env_vars = {k: v for k, v in env_vars.items() if k != "AGENT_CONFIG_JSON"}
         runtime_env_vars.update(_config_json_env_var(config_json, runtime_env_vars, artifact_bucket, artifact_key, region))
 
-        # Replace config entries
-        db.query(ConfigEntry).filter(ConfigEntry.agent_id == agent_id).delete()
+        # Rewrite only the env var entries. The rest (provider key and LiteLLM
+        # alias, Cognito client, anything set through PUT /config) stay, since
+        # invocation and agent deletion depend on them (issue #147).
         for key, value in env_vars.items():
-            db.add(ConfigEntry(
-                agent_id=agent.id,
-                key=key,
-                value=value,
-                is_secret=False,
-                source="env_var",
-            ))
+            _upsert_config_entry(db, agent.id, key, value, is_secret=False, source="env_var")
         db.commit()
 
         lifecycle_config = None
@@ -2397,7 +2728,7 @@ def _update_deploy_agent_background(
             vpc_cfg = db.query(VpcConfig).filter(VpcConfig.id == request.vpc_config_id).first() if request.network_mode == "VPC" and request.vpc_config_id else None
             _backend, _backend_ref = backend_for(agent)
             response = _backend.update(_backend_ref, AgentSpec(
-                description=request.description,
+                description=request.description or "",
                 options={
                     "role_arn": agent.execution_role_arn,
                     "env_vars": runtime_env_vars,
@@ -2439,6 +2770,7 @@ def _update_deploy_agent_background(
                     "allowed_clients": stored_clients,
                     "allowed_scopes": request.authorizer_allowed_scopes,
                 })
+                _store_cognito_client(agent, request, region, db)
 
             db.commit()
             logger.info("Deploy agent update complete: agent=%s runtime_id=%s", agent_id, agent.runtime_id)
@@ -2489,6 +2821,10 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
             detail=f"Unsupported provider '{harness_provider}'. Must be one of: {sorted(SUPPORTED_PROVIDER_IDS)}"
         )
     guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "harness", harness_provider, db)
+    _prompt_cache_block_or_422(request, "harness", harness_provider)
+    harness_run_limits = _run_limits_or_422(request)
+    harness_allowed_tools = _allowed_tools_or_422(request, "harness")
+    _browser_or_422(request)
     if harness_provider == "litellm":
         from app.services.litellm import get_agent_base_url
         if not get_agent_base_url(db) and not os.getenv("LOOM_LITELLM_PROXY_BASE_URL"):
@@ -2573,6 +2909,10 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
     if request.memory_ids:
         memory_records = db.query(Memory).filter(Memory.id.in_(request.memory_ids)).all()
         assert_bindable(memory_records, user, resource_label="memory resource")
+        memory_snapshots = [
+            {"name": m.name, "memory_id": m.memory_id, "arn": m.arn}
+            for m in memory_records
+        ]
 
     # The code interpreter's execution_role_arn comes from this row, so an
     # unchecked bind here hands another group's IAM role to this agent —
@@ -2601,10 +2941,6 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
             ).all(),
             user, resource_label="managed role",
         )
-        memory_snapshots = [
-            {"name": m.name, "memory_id": m.memory_id, "arn": m.arn}
-            for m in memory_records
-        ]
 
     # Resolve VPC subnet/SG IDs for harness VPC networking
     harness_vpc_subnet_ids: list[str] | None = None
@@ -2718,8 +3054,10 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
         mcp_snapshots=mcp_snapshots,
         memory_snapshots=memory_snapshots,
         extra_harness_tools=extra_harness_tools,
-        max_iterations=request.harness_max_iterations,
+        max_iterations=harness_run_limits.max_iterations,
         max_tokens=request.harness_max_tokens,
+        run_limits=harness_run_limits,
+        allowed_tools=harness_allowed_tools,
         authorizer_config=authorizer_config,
         network_mode=request.network_mode,
         vpc_subnet_ids=harness_vpc_subnet_ids,
@@ -2733,6 +3071,8 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
         provider=harness_provider,
         base_url=request.base_url,
         guardrail_block=guardrail_block,
+        browser_spec=_browser_spec(request, db),
+        caller_tools_enabled=request.caller_tools_enabled,
     )
 
     return response_data
@@ -2771,6 +3111,10 @@ def _deploy_harness_background(
     provider: str = "bedrock",
     base_url: str | None = None,
     guardrail_block: dict[str, Any] | None = None,
+    run_limits: RunLimits | None = None,
+    allowed_tools: list[str] | None = None,
+    browser_spec: dict[str, Any] | None = None,
+    caller_tools_enabled: bool = False,
 ) -> None:
     """Background task that creates credential providers and the harness in AWS."""
     db = SessionLocal()
@@ -2949,6 +3293,24 @@ def _deploy_harness_background(
                 "config": {"agentCoreCodeInterpreter": {"codeInterpreterArn": ci_arn}},
             })
 
+        # The agent's own browser (issue #97); see app/services/browser.py.
+        browser_integration: dict[str, Any] | None = None
+        if browser_spec:
+            agent.deployment_status = "creating_browser"
+            db.commit()
+            try:
+                browser_id, browser_arn = _sync_browser_resource(agent, db, region, browser_spec)
+            except Exception as e:
+                agent.status = "FAILED"
+                agent.deployment_status = "failed"
+                agent.status_reason = caller_error_detail(e, "Browser creation failed", logger)[:1000]
+                db.commit()
+                logger.error("Failed to create browser for harness agent %s: %s", agent_id, e)
+                return
+            from app.services.browser import harness_browser_tool
+            harness_tools.append(harness_browser_tool(browser_arn))
+            browser_integration = _browser_integration(browser_id, region, browser_spec["network_mode"])
+
         agent.deployment_status = "deploying"
         db.commit()
 
@@ -2998,10 +3360,14 @@ def _deploy_harness_background(
                 "deploy_tools": harness_tools,
                 "max_iterations": max_iterations,
             },
+            "run_limits": (run_limits or resolve_ceilings(None)).to_dict(),
+            "allowed_tools": _harness_allowed_tools(allowed_tools, harness_tools),
+            "caller_tools": {"enabled": bool(caller_tools_enabled)},
             "integrations": {
                 "mcp_servers": mcp_server_configs,
                 "a2a_agents": [],
                 "memory": {"enabled": len(memory_configs) > 0, "resources": memory_configs},
+                **({"browser": browser_integration} if browser_integration else {}),
             },
             "guardrail": guardrail_block,
         })
@@ -3052,6 +3418,9 @@ def _deploy_harness_background(
                 "tools": harness_tools if harness_tools else None,
                 "max_iterations": max_iterations,
                 "max_tokens": max_tokens,
+                "timeout_seconds": (run_limits or resolve_ceilings(None)).timeout_seconds,
+                "max_output_tokens": (run_limits or resolve_ceilings(None)).max_output_tokens,
+                "allowed_tools": _harness_allowed_tools(allowed_tools, harness_tools),
                 "authorizer_config": authorizer_config,
                 "network_mode": network_mode,
                 "vpc_subnet_ids": vpc_subnet_ids,
@@ -3158,6 +3527,10 @@ def _update_harness_background(
     litellm_cp_name: str | None = None,
     litellm_cp_arn: str | None = None,
     guardrail_block: dict[str, Any] | None = None,
+    run_limits: RunLimits | None = None,
+    allowed_tools: list[str] | None = None,
+    browser_spec: dict[str, Any] | None = None,
+    caller_tools_enabled: bool = False,
 ) -> None:
     """Background task that updates an existing harness via UpdateHarness API."""
     db = SessionLocal()
@@ -3306,6 +3679,21 @@ def _update_harness_background(
                 "config": {"agentCoreCodeInterpreter": {"codeInterpreterArn": update_ci_arn}},
             })
 
+        browser_integration: dict[str, Any] | None = None
+        if browser_spec or agent.browser_id:
+            try:
+                browser_id, browser_arn = _sync_browser_resource(agent, db, region, browser_spec)
+            except Exception as e:
+                agent.deployment_status = "failed"
+                agent.status_reason = caller_error_detail(e, "Browser creation failed", logger)[:1000]
+                db.commit()
+                logger.error("Failed to create browser for harness update %s: %s", agent_id, e)
+                return
+            if browser_id and browser_arn and browser_spec:
+                from app.services.browser import harness_browser_tool
+                harness_tools.append(harness_browser_tool(browser_arn))
+                browser_integration = _browser_integration(browser_id, region, browser_spec["network_mode"])
+
         config_json = json.dumps({
             "system_prompt": system_prompt,
             "model_id": model_id,
@@ -3319,10 +3707,14 @@ def _update_harness_background(
                 "deploy_tools": harness_tools,
                 "max_iterations": max_iterations,
             },
+            "run_limits": (run_limits or resolve_ceilings(None)).to_dict(),
+            "allowed_tools": _harness_allowed_tools(allowed_tools, harness_tools),
+            "caller_tools": {"enabled": bool(caller_tools_enabled)},
             "integrations": {
                 "mcp_servers": mcp_server_configs,
                 "a2a_agents": [],
                 "memory": {"enabled": len(memory_configs) > 0, "resources": memory_configs},
+                **({"browser": browser_integration} if browser_integration else {}),
             },
             "guardrail": guardrail_block,
         })
@@ -3345,6 +3737,9 @@ def _update_harness_background(
                 "tools": harness_tools if harness_tools else None,
                 "max_iterations": max_iterations,
                 "max_tokens": max_tokens,
+                "timeout_seconds": (run_limits or resolve_ceilings(None)).timeout_seconds,
+                "max_output_tokens": (run_limits or resolve_ceilings(None)).max_output_tokens,
+                "allowed_tools": _harness_allowed_tools(allowed_tools, harness_tools),
                 "authorizer_config": authorizer_config,
                 "network_mode": network_mode,
                 "vpc_subnet_ids": vpc_subnet_ids,
@@ -3467,6 +3862,113 @@ def _register_agent_in_registry_background(agent_id: int) -> None:
             db.commit()
     finally:
         db.close()
+
+
+def _stored_browser_network_mode(stored_config: dict[str, Any]) -> str | None:
+    block = (stored_config.get("integrations") or {}).get("browser")
+    mode = block.get("network_mode") if isinstance(block, dict) else None
+    return mode if isinstance(mode, str) else None
+
+
+def _caller_tools_or_400(request: AgentCreateRequest, source: str) -> None:
+    """Caller-defined inline functions are a managed-agent feature (issue #97)."""
+    if request.caller_tools_enabled and source != "harness":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="caller_tools_enabled is only available for managed agents",
+        )
+
+
+def _redeploy_caller_tools(request: AgentCreateRequest, stored_config: dict[str, Any]) -> None:
+    """Keep the owner's caller-tools setting on a redeploy that doesn't mention it."""
+    if "caller_tools_enabled" not in request.model_fields_set:
+        request.caller_tools_enabled = caller_tools_enabled(stored_config)
+
+
+def _redeploy_browser_request(request: AgentCreateRequest, agent: Agent, stored_config: dict[str, Any]) -> None:
+    """Keep the agent's browser on a redeploy that doesn't mention it.
+
+    ``browser_enabled`` defaults to False, so without this a redeploy that
+    omits it would delete the browser; ``browser_enabled: false`` does that
+    explicitly.
+    """
+    if "browser_enabled" not in request.model_fields_set:
+        request.browser_enabled = bool(agent.browser_id)
+    if "browser_network_mode" not in request.model_fields_set:
+        request.browser_network_mode = _stored_browser_network_mode(stored_config) or "PUBLIC"
+
+
+def _browser_or_422(request: AgentCreateRequest) -> None:
+    """Reject a browser request the agent's network can't support.
+
+    A VPC browser runs in the agent's own subnets and security groups, so the
+    agent itself must be deployed into a VPC.
+    """
+    if request.browser_enabled and request.browser_network_mode == "VPC" and not (
+        request.network_mode == "VPC" and request.vpc_config_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="browser_network_mode VPC needs the agent deployed with network_mode VPC and a vpc_config_id",
+        )
+
+
+def _browser_spec(
+    request: AgentCreateRequest, db: Session, stored_config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """What browser the request asks for, or None for no browser.
+
+    Resolved in the request's own session, so a background task gets plain
+    values: the network mode, for VPC the agent's subnets and groups, and on
+    a redeploy the network mode the current browser was created with (the
+    harness update endpoint replaces the stored config before its task runs).
+    """
+    if not request.browser_enabled:
+        return None
+    spec: dict[str, Any] = {
+        "network_mode": request.browser_network_mode, "subnet_ids": None, "security_group_ids": None,
+        "previous_network_mode": _stored_browser_network_mode(stored_config or {}),
+    }
+    if request.browser_network_mode == "VPC":
+        vpc_cfg = db.query(VpcConfig).filter(VpcConfig.id == request.vpc_config_id).first()
+        if vpc_cfg:
+            spec["subnet_ids"], spec["security_group_ids"] = vpc_cfg.get_subnet_ids(), vpc_cfg.get_sg_ids()
+    return spec
+
+
+def _sync_browser_resource(
+    agent: Agent, db: Session, region: str, spec: dict[str, Any] | None,
+) -> tuple[str | None, str | None]:
+    """Create, keep or delete the agent's browser to match ``spec``.
+
+    Returns ``(browser_id, browser_arn)``, both None when the browser is off.
+    An existing browser is kept when its network mode is unchanged; otherwise
+    it is replaced. Raises if a needed browser can't be created.
+    """
+    from app.services import browser as browser_service
+
+    existing = agent.browser_id
+    if existing and (spec is None or spec.get("previous_network_mode") != spec["network_mode"]):
+        browser_service.delete_browser(existing, region)
+        agent.browser_id = None
+        db.commit()
+        existing = None
+    if spec is None:
+        return None, None
+    if existing:
+        return existing, browser_service.browser_arn(existing, region)
+    browser_id, browser_arn = browser_service.create_browser(
+        agent.name, region, spec["network_mode"], spec["subnet_ids"], spec["security_group_ids"],
+        agent.get_tags() or None,
+    )
+    agent.browser_id = browser_id
+    db.commit()
+    return browser_id, browser_arn
+
+
+def _browser_integration(browser_id: str, region: str, network_mode: str) -> dict[str, Any]:
+    """The ``integrations.browser`` block a Custom Agent reads."""
+    return {"enabled": True, "identifier": browser_id, "region": region, "network_mode": network_mode}
 
 
 def _new_code_interpreter_name(agent_name: str) -> str:
@@ -3895,6 +4397,19 @@ def delete_agent(
     if _ci_id and _ci_region:
         _delete_code_interpreter(_ci_id, _ci_region)
 
+    # The agent's own browser, by the id recorded when it was created; its
+    # open sessions are stopped first.
+    if agent.browser_id:
+        from app.services.browser import delete_browser
+        _browser_region = _region
+        try:
+            browser_block = json.loads(config_map.get("AGENT_CONFIG_JSON") or "{}").get("integrations", {}).get("browser")
+            if isinstance(browser_block, dict) and browser_block.get("region"):
+                _browser_region = browser_block["region"]
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            pass
+        delete_browser(agent.browser_id, _browser_region)
+
     # Clean up credential providers
     for cp_name in cp_names:
         try:
@@ -4078,7 +4593,7 @@ def refresh_agent(agent_id: int, user: UserInfo = Depends(require_scopes("agent:
         except Exception as e:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to describe harness: {str(e)}"
+                detail=caller_error_detail(e, "Failed to describe harness", logger)
             )
 
     try:
@@ -4086,7 +4601,7 @@ def refresh_agent(agent_id: int, user: UserInfo = Depends(require_scopes("agent:
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to describe runtime: {str(e)}"
+            detail=caller_error_detail(e, "Failed to describe runtime", logger)
         )
 
     try:
@@ -4135,79 +4650,6 @@ def refresh_agent(agent_id: int, user: UserInfo = Depends(require_scopes("agent:
     return _agent_response(agent, db)
 
 
-@router.post("/{agent_id}/redeploy", response_model=AgentResponse)
-def redeploy_agent_endpoint(agent_id: int, user: UserInfo = Depends(require_scopes("agent:write")), db: Session = Depends(get_db)) -> AgentResponse:
-    """Redeploy an agent with its current code and config."""
-    agent = get_agent_or_404(agent_id, db, user)
-
-    if agent.source != "deploy":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Only deployed agents can be redeployed"
-        )
-
-    if not agent.runtime_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Agent is missing runtime_id"
-        )
-
-    config_entries = db.query(ConfigEntry).filter(ConfigEntry.agent_id == agent_id).all()
-    env_vars = {entry.key: entry.value for entry in config_entries if entry.value is not None}
-
-    agent.deployment_status = "deploying"
-    db.commit()
-
-    # This endpoint reuses the existing artifact unchanged — but if the
-    # stored env vars now exceed AgentCore Runtime V2's total environmentVariables
-    # payload cap (e.g. a skill was attached since the last full redeploy), the
-    # artifact needs a fresh rebuild just to bake the config file into it.
-    artifact_bucket: str | None = None
-    artifact_key: str | None = None
-    config_json = env_vars.get("AGENT_CONFIG_JSON")
-    if config_json and env_vars_total_bytes(env_vars) > MAX_ENV_VARS_TOTAL_BYTES:
-        try:
-            artifact_bucket, artifact_key = build_agent_artifact(
-                agent.region, agent_framework=agent.agent_framework or "strands"
-            )
-        except Exception as e:
-            agent.deployment_status = "failed"
-            db.commit()
-            logger.error("Failed to rebuild artifact for oversized config on agent %s: %s", agent.id, e)
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to rebuild artifact: {str(e)}"
-            )
-        other_env_vars = {k: v for k, v in env_vars.items() if k != "AGENT_CONFIG_JSON"}
-        env_vars = other_env_vars | _config_json_env_var(config_json, other_env_vars, artifact_bucket, artifact_key, agent.region)
-
-    try:
-        _backend, _backend_ref = backend_for(agent)
-        response = _backend.update(_backend_ref, AgentSpec(
-            options={
-                "env_vars": env_vars if env_vars else None,
-                "artifact_bucket": artifact_bucket,
-                "artifact_prefix": artifact_key,
-            },
-        )).raw
-        agent.deployment_status = "deployed"
-        agent.status = response.get("status", "ACTIVE")
-        agent.deployed_at = datetime.utcnow()
-        agent.last_refreshed_at = datetime.utcnow()
-        db.commit()
-        db.refresh(agent)
-    except Exception as e:
-        agent.deployment_status = "failed"
-        db.commit()
-        logger.error("Failed to redeploy agent %s: %s", agent.id, e)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to redeploy agent: {str(e)}"
-        )
-
-    return _agent_response(agent, db)
-
-
 @router.put("/{agent_id}/redeploy-deploy", response_model=AgentResponse)
 def redeploy_deploy_agent(
     agent_id: int,
@@ -4221,7 +4663,6 @@ def redeploy_deploy_agent(
     Rebuilds the artifact and calls update_agent_runtime in-place so the
     existing runtime ID and ARN are preserved.
     """
-    _validate_system_prompt_size(request)
     agent = get_agent_or_404(agent_id, db, user)
 
     if agent.source != "deploy":
@@ -4230,7 +4671,16 @@ def redeploy_deploy_agent(
             detail="Only deploy-type agents can be updated via this endpoint",
         )
     _require_enabled_models([request.model_id, *(request.allowed_model_ids or [])], db, keep=_current_model_ids(agent))
-    guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "deploy", request.provider, db)
+    stored_config = _stored_agent_config(agent)
+    provider = _redeploy_provider(request, stored_config)
+    _validate_redeploy_provider(provider, request, stored_config, db)
+    guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "deploy", provider, db)
+    prompt_cache_block = _prompt_cache_block_or_422(request, "deploy", provider)
+    run_limits_block = _redeploy_run_limits(request, stored_config).to_dict()
+    _allowed_tools_or_422(request, "deploy")
+    _redeploy_browser_request(request, agent, stored_config)
+    _browser_or_422(request)
+    _caller_tools_or_400(request, "deploy")
 
     if not agent.runtime_id:
         raise HTTPException(
@@ -4402,6 +4852,10 @@ def redeploy_deploy_agent(
         region=region,
         account_id=account_id,
         guardrail_block=guardrail_block,
+        prompt_cache_block=prompt_cache_block,
+        provider=provider,
+        stored_config=stored_config,
+        run_limits_block=run_limits_block,
     )
 
     return _agent_response(agent, db)
@@ -4429,6 +4883,13 @@ def redeploy_harness_agent(
         )
     _require_enabled_models([request.model_id, *(request.allowed_model_ids or [])], db, keep=_current_model_ids(agent))
     guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "harness", request.provider, db)
+    _prompt_cache_block_or_422(request, "harness", request.provider)
+    stored_harness_config = _stored_agent_config(agent)
+    harness_run_limits = _redeploy_run_limits(request, stored_harness_config)
+    harness_allowed_tools = _redeploy_allowed_tools(request, "harness", stored_harness_config)
+    _redeploy_browser_request(request, agent, stored_harness_config)
+    _browser_or_422(request)
+    _redeploy_caller_tools(request, stored_harness_config)
 
     if not agent.harness_id:
         raise HTTPException(
@@ -4588,6 +5049,10 @@ def redeploy_harness_agent(
     if request.memory_ids:
         mem_records = db.query(Memory).filter(Memory.id.in_(request.memory_ids)).all()
         assert_bindable(mem_records, user, resource_label="memory resource")
+        update_memory_snapshots = [
+            {"name": m.name, "memory_id": m.memory_id, "arn": m.arn}
+            for m in mem_records
+        ]
 
     # The code interpreter's execution_role_arn comes from this row, so an
     # unchecked bind here hands another group's IAM role to this agent —
@@ -4616,10 +5081,6 @@ def redeploy_harness_agent(
             ).all(),
             user, resource_label="managed role",
         )
-        update_memory_snapshots = [
-            {"name": m.name, "memory_id": m.memory_id, "arn": m.arn}
-            for m in mem_records
-        ]
 
     # Resolve VPC subnet/SG IDs for harness VPC networking
     update_vpc_subnet_ids: list[str] | None = None
@@ -4656,8 +5117,10 @@ def redeploy_harness_agent(
         mcp_snapshots=mcp_snapshots,
         memory_snapshots=update_memory_snapshots,
         extra_harness_tools=extra_harness_tools,
-        max_iterations=request.harness_max_iterations,
+        max_iterations=harness_run_limits.max_iterations,
         max_tokens=request.harness_max_tokens,
+        run_limits=harness_run_limits,
+        allowed_tools=harness_allowed_tools,
         authorizer_config=authorizer_config,
         network_mode=request.network_mode,
         vpc_subnet_ids=update_vpc_subnet_ids,
@@ -4674,6 +5137,8 @@ def redeploy_harness_agent(
         litellm_cp_name=litellm_cp_name,
         litellm_cp_arn=litellm_cp_arn,
         guardrail_block=guardrail_block,
+        browser_spec=_browser_spec(request, db, stored_harness_config),
+        caller_tools_enabled=request.caller_tools_enabled,
     )
 
     return _agent_response(agent, db)
@@ -4756,7 +5221,7 @@ def get_guardrail_interventions(
         logger.warning("Guardrail intervention query failed for agent %s: %s", agent_id, exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Unable to query guardrail interventions: {exc}",
+            detail=caller_error_detail(exc, "Unable to query guardrail interventions", logger),
         ) from exc
     return GuardrailInterventionsResponse(interventions=records)
 
@@ -4840,6 +5305,18 @@ def export_agent(agent_id: int, user: UserInfo = Depends(require_scopes("admin:w
                 ) if k in block
             }}
 
+    # Per-run ceilings and managed-agent allowed tools (issue #97), in the
+    # create/redeploy request's shape.
+    if agent.source in ("deploy", "harness") and isinstance(agent_config.get("run_limits"), dict):
+        data["run_limits"] = RunLimits.from_dict(agent_config["run_limits"]).to_dict()
+    if agent.source == "harness" and isinstance(agent_config.get("allowed_tools"), list):
+        data["allowed_tools"] = agent_config["allowed_tools"]
+
+    # Prompt caching (issue #94), in the create/redeploy request's shape.
+    prompt_cache = agent_config.get("prompt_cache")
+    if isinstance(prompt_cache, dict) and prompt_cache.get("enabled"):
+        data["prompt_cache"] = {"enabled": True, "ttl": prompt_cache.get("ttl") or "5m"}
+
     if agent.network_mode and agent.network_mode != "PUBLIC":
         vpc_block: dict[str, Any] = {"mode": agent.network_mode}
         if agent.network_mode == "VPC" and agent.vpc_config_id:
@@ -4883,12 +5360,18 @@ def export_agent(agent_id: int, user: UserInfo = Depends(require_scopes("admin:w
             data["authorizer"] = ac.name
 
     if agent.source == "harness":
-        max_iterations = agent_config.get("max_iterations") or agent_config.get("harness", {}).get("max_iterations")
+        max_iterations = (
+            agent_config.get("max_iterations")
+            or (agent_config.get("harness_config") or {}).get("max_iterations")
+            or (agent_config.get("harness") or {}).get("max_iterations")
+        )
         if max_iterations:
             data["max_iterations"] = max_iterations
         max_tokens = agent_config.get("max_tokens") or agent_config.get("harness", {}).get("max_tokens")
         if max_tokens:
             data["max_tokens"] = max_tokens
+        if caller_tools_enabled(agent_config):
+            data["caller_tools_enabled"] = True
         harness_cfg = agent_config.get("harness_config", {})
         deploy_tools = harness_cfg.get("deploy_tools", [])
         for tool in deploy_tools:
@@ -4934,6 +5417,9 @@ def export_agent(agent_id: int, user: UserInfo = Depends(require_scopes("admin:w
             else:
                 ci_export["role"] = role_arn
         data["code_interpreter"] = ci_export
+    browser_cfg = integrations.get("browser")
+    if agent.browser_id and isinstance(browser_cfg, dict):
+        data["browser"] = {"enabled": True, "network_mode": browser_cfg.get("network_mode") or "PUBLIC"}
 
     skill_integrations = db.query(Integration).filter(
         Integration.agent_id == agent_id,
@@ -5056,9 +5542,9 @@ def patch_agent(
             patched_base_url = get_agent_base_url(db) or ""
             virtual_key = vend_virtual_key(agent.id, agent.name, agent.get_allowed_model_ids(), db)
             if virtual_key:
-                api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, "litellm", virtual_key, agent.region)
+                api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, "litellm", virtual_key, agent.region, agent.get_tags().get("loom:group"))
         elif request.api_key:
-            api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, request.provider or "custom", request.api_key, agent.region)
+            api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, request.provider or "custom", request.api_key, agent.region, agent.get_tags().get("loom:group"))
         if api_key_secret_arn:
             entry = next((e for e in agent.config_entries if e.key == "LLM_PROVIDER_API_KEY_SECRET_ARN"), None)
             if entry:
@@ -5459,7 +5945,7 @@ def test_obo_exchange(
         return TestOboResponse(
             success=False,
             message="ACPS client is not configured in this environment",
-            error=str(e),
+            error=public_error_message(e),
         )
 
     try:
@@ -5507,5 +5993,5 @@ def test_obo_exchange(
         return TestOboResponse(
             success=False,
             message="OBO token exchange failed",
-            error=str(e),
+            error=public_error_message(e),
         )

@@ -22,6 +22,7 @@ from src.config import AgentConfig
 from src.integrations.a2a_client import create_a2a_tools
 from src.integrations.approval import ApprovalPlugin, ApprovalPolicyMatcher, apply_confirmation_to_tools
 from src.integrations.guardrails import GuardrailTraceClient, enforce_applies
+from src.integrations.browser import build_browser_tools
 from src.integrations.code_interpreter import AgentCoreCodeInterpreterTools, build_code_interpreter_tools
 from src.integrations.mcp_client import build_toolsets
 from src.integrations.memory import MemoryPlugin
@@ -29,6 +30,29 @@ from src.integrations.secrets import resolve_secret
 from src.telemetry import TelemetryPlugin
 
 logger = logging.getLogger(__name__)
+
+
+def _prompt_cache_kwargs(config: AgentConfig) -> dict[str, Any]:
+    """LiteLLM cache points for Bedrock prompt caching (issue #94).
+
+    One on the system prompt (caching the tools and system prefix) and one on
+    the latest message (caching the conversation so far, so each tool-loop
+    call re-reads it), the same places Strands' ``CacheConfig("auto")`` uses.
+    Like that strategy, only Claude models get them: other Bedrock models
+    may reject a cache point, so they run uncached.
+    """
+    if config.prompt_cache is None:
+        return {}
+    model_id = config.model_id.lower()
+    if "claude" not in model_id and "anthropic" not in model_id:
+        logger.info("Prompt caching skipped: %s is not a Claude model", config.model_id)
+        return {}
+    control = {"type": "ephemeral", "ttl": config.prompt_cache.ttl}
+    logger.info("Prompt caching enabled for LiteLlm (ttl=%s)", config.prompt_cache.ttl)
+    return {"cache_control_injection_points": [
+        {"location": "message", "role": "system", "control": control},
+        {"location": "message", "index": -1, "control": control},
+    ]}
 
 
 def build_model(config: AgentConfig) -> str | BaseLlm:
@@ -77,8 +101,9 @@ def build_model(config: AgentConfig) -> str | BaseLlm:
                 aws_region_name=region,
                 guardrailConfig=guardrail_config,
                 llm_client=GuardrailTraceClient(),
+                **_prompt_cache_kwargs(config),
             )
-        return LiteLlm(model=f"bedrock/{config.model_id}", aws_region_name=region)
+        return LiteLlm(model=f"bedrock/{config.model_id}", aws_region_name=region, **_prompt_cache_kwargs(config))
 
     if provider not in ("openai", "anthropic", "litellm"):
         raise ValueError(f"Unsupported model provider: '{provider}'")
@@ -180,6 +205,13 @@ async def build_agent(
             "Loaded %d Code Interpreter tool(s) (region=%s)",
             len(ci_function_tools), config.integrations.code_interpreter.region or "default",
         )
+
+    # Browser tools (AgentCore Browser; see integrations/browser.py). The
+    # handler stops their session at the end of each turn.
+    if config.integrations.browser.enabled:
+        browser_function_tools, browser = build_browser_tools(config.integrations.browser)
+        tools.extend(browser_function_tools)
+        logger.info("Loaded %d browser tool(s) (browser=%s)", len(browser_function_tools), browser.identifier)
 
     # Approval predicates — applied per-tool after construction since
     # McpToolset-generated tools' names aren't known until the server is

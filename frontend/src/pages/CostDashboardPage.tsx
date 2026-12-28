@@ -13,25 +13,13 @@ import type { SortDirection } from "@/components/SortableCardGrid";
 import { useAuth } from "@/contexts/AuthContext";
 import { trackAction } from "@/api/audit";
 import { ScrollText, Loader2, ChevronRight, ChevronDown } from "lucide-react";
+import { formatCost, formatTokens } from "@/lib/costBreakdown";
+import { CostBreakdownCard } from "@/components/CostBreakdownCard";
 
 interface CostDashboardPageProps {
   readOnly?: boolean;
   groupRestriction?: string;
   days: number;
-}
-
-function formatCost(cost: number): string {
-  if (cost === 0) return "$0.00";
-  if (cost < 0.01) return `$${cost.toFixed(6)}`;
-  if (cost < 1) return `$${cost.toFixed(4)}`;
-  return `$${cost.toFixed(2)}`;
-}
-
-function formatTokens(count: number): string {
-  if (count === 0) return "0";
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
-  if (count >= 10_000) return `${(count / 1_000).toFixed(1)}K`;
-  return count.toLocaleString();
 }
 
 /* ---------- derived cost helpers ---------- */
@@ -275,6 +263,9 @@ export function CostDashboardPage({ groupRestriction, days }: CostDashboardPageP
                       <span className="font-mono text-[10.5px] text-muted-foreground">{Math.round(modelShare)}%</span>
                     </div>
                     <span className="text-[11.5px] text-muted-foreground">{formatTokens(data.total_input_tokens)} in · {formatTokens(data.total_output_tokens)} out</span>
+                    {(data.total_cache_read_input_tokens || data.total_cache_write_input_tokens) ? (
+                      <span className="text-[11.5px] text-muted-foreground">{formatTokens(data.total_cache_read_input_tokens ?? 0)} cache read · {formatTokens(data.total_cache_write_input_tokens ?? 0)} cache write</span>
+                    ) : null}
                   </div>
                   <div className="flex flex-col gap-1">
                     <div className="flex items-center gap-1.5">
@@ -377,6 +368,9 @@ export function CostDashboardPage({ groupRestriction, days }: CostDashboardPageP
                 </Table>
               )}
             </Card>
+
+            {/* by user, group or day, with filters (issue #21) */}
+            <CostBreakdownCard days={days} refreshKey={data} groupRestriction={groupRestriction} />
 
             {/* Memory actuals detail (secondary, appears once actuals are pulled) */}
             {actuals && actuals.memory.length > 0 && (

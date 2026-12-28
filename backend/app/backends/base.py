@@ -132,7 +132,7 @@ class InvokeRequest:
     moving a call site onto a backend changes nothing about what it sends.
     Resuming a paused turn is an invoke too: the decision travels in
     ``options`` (for AgentCore, ``interrupt_response``, ``elicitation_response``
-    or a harness tool result identified by ``tool_use_id``).
+    or the harness tool calls' answers in ``results``).
     """
 
     session_id: str

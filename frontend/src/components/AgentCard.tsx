@@ -7,6 +7,7 @@ import { useTimezone } from "@/contexts/TimezoneContext";
 import { formatTimestamp, capitalize } from "@/lib/format";
 import { statusVariant } from "@/lib/status";
 import { StatusPill } from "@/components/StatusPill";
+import { UsageNotTrackedPill } from "@/components/UsageNotTrackedPill";
 import { RegistryStatusBadge } from "@/components/RegistryStatusBadge";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import type { AgentResponse, ModelOption } from "@/api/types";
@@ -33,6 +34,7 @@ const DEPLOY_IN_PROGRESS = new Set([
   "creating_role",
   "building_artifact",
   "creating_ci_resource",
+  "creating_browser",
   "deploying",
   "updating",
 ]);
@@ -56,6 +58,7 @@ function phaseLabel(agent: AgentResponse): string | null {
     case "creating_role": return "Creating IAM role";
     case "building_artifact": return "Building artifact";
     case "creating_ci_resource": return "Building artifact & creating Code Interpreter";
+    case "creating_browser": return "Creating browser";
     case "deploying": return agent.source === "harness" ? "Creating harness" : "Deploying runtime";
     default: break;
   }
@@ -189,6 +192,7 @@ export function AgentCard({ agent, onSelect, onDelete, onEdit, readOnly, deleteS
         {agent.status && agent.status !== "READY" && (
           <StatusPill label={agent.status} variant={statusVariant(agent.status)} className="w-fit" />
         )}
+        {agent.usage_tracked === false && <UsageNotTrackedPill />}
         {creating && (
           <div className="flex items-center gap-1.5 text-muted-foreground">
             <Loader2 className="h-3 w-3 animate-spin" />

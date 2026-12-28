@@ -43,6 +43,9 @@ from mcp.types import ElicitResult
 from src.config import AgentConfig, GuardrailConfig, MCPServerConfig, AuthConfig, load_config
 from src.agent import _build_model, attach_mcp_tools, build_agent
 from src.integrations.approval import NON_INTERACTIVE_STATE_KEY, ApprovalHook
+from src.integrations.browser import release_browser_sessions
+from src.integrations.code_interpreter import AgentCoreCodeInterpreterTools
+from src.integrations.run_limits import RunLimiter, effective_limits
 from src.integrations.guardrails import (
     GUARDRAIL_NOT_ALLOWED_MESSAGE,
     GUARDRAIL_NOT_ALLOWED_TEXT,
@@ -50,6 +53,7 @@ from src.integrations.guardrails import (
     guardrail_cache_key,
     resolve_invocation_guardrail,
 )
+from src.integrations.usage import LegUsage
 from src.integrations.mcp_client import has_deferred_auth_servers, _build_transport_callable, drain_token_info_events, reset_token_info_state, set_user_access_token
 from src.telemetry import trace_invocation
 
@@ -77,7 +81,7 @@ _default_model: Model | None = None
 # overrides keep the guardrail.
 _model_cache: dict[tuple[Any, ...], Model] = {}
 _approval_hook: ApprovalHook | None = None
-_code_interpreter = None  # AgentCoreCodeInterpreter instance for pre-warm
+_code_interpreter: AgentCoreCodeInterpreterTools | None = None  # pre-warmed at cold start
 
 # Elicitation bridge state (persists across HTTP invocations on same container)
 # When a tool calls ctx.elicit(), the agent task blocks. The HTTP response ends
@@ -89,19 +93,17 @@ _elicit_queues: dict[str, asyncio.Queue] = {}  # session_id -> event queue from 
 _agent_tasks: dict[str, asyncio.Task] = {}  # session_id -> background agent task
 
 
-def _prewarm_code_interpreter(ci) -> None:
+def _prewarm_code_interpreter(ci: AgentCoreCodeInterpreterTools) -> None:
     """Pre-warm the code interpreter session in a background thread.
 
-    Session creation takes 30-60s. Calling _ensure_session here at container
-    startup means the session is READY before the first tool invocation arrives,
-    avoiding the AgentCore Runtime HTTP streaming timeout.
+    Session creation takes 30-60s. Starting it at container startup means the
+    session is READY before the first tool invocation arrives, avoiding the
+    AgentCore Runtime HTTP streaming timeout. ``prewarm()`` logs and swallows
+    its own failures; the session is then created on first use.
     """
-    try:
-        logger.info("Pre-warming code interpreter session in background thread")
-        ci._ensure_session(None)
-        logger.info("Code interpreter session pre-warm complete")
-    except Exception as e:
-        logger.warning("Code interpreter pre-warm failed: %s. Session will be created on first use.", e)
+    logger.info("Pre-warming code interpreter session in background thread")
+    ci.prewarm()
+    logger.info("Code interpreter session pre-warm finished")
 
 
 def _get_agent():
@@ -454,6 +456,9 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
     # Guardrail observation for this invocation (enforce: trace/stop reason;
     # monitor: ApplyGuardrail on input, started now so the model isn't delayed).
     guardrail_session = _new_guardrail_session(guardrail, session_id)
+    # Per-run limits (issue #97): Loom's narrowed values, clamped again to
+    # this agent's own ceilings.
+    run_limiter = RunLimiter(effective_limits(payload.get("run_limits"), _config.run_limits if _config else None))
     if guardrail_session:
         guardrail_session.start_input(agent_input)
 
@@ -463,6 +468,9 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
         _elicit_queues[session_id] = queue
 
         async def _run_agent_task():
+            leg_usage = LegUsage(agent)
+            leg_usage_sent = False
+            result = None
             try:
                 with trace_invocation(invocation_id=session_id) as span:
                     span.set_attribute("agent.session_id", session_id)
@@ -471,7 +479,12 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                     # see https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/observability-configure.html.
                     span.set_attribute("session.id", session_id)
                     result = None
-                    stream = agent.stream_async(agent_input, invocation_state={"session_id": session_id, "actor_id": actor_id})
+                    run_limiter.start()
+                    stream = agent.stream_async(
+                        agent_input,
+                        invocation_state={"session_id": session_id, "actor_id": actor_id},
+                        **run_limiter.stream_kwargs(),
+                    )
                     async for event in stream:
                         if guardrail_session:
                             for g_event in guardrail_session.poll() + guardrail_session.observe_stream_event(event):
@@ -508,6 +521,17 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                         for g_event in await guardrail_session.finish(_guardrail_stopped(result)):
                             await queue.put(g_event)
 
+                    # Usage before the interrupt: Loom waits for the approval
+                    # as soon as it reads one, holding this stream open.
+                    usage_event = leg_usage.event()
+                    leg_usage_sent = usage_event is not None
+                    if usage_event:
+                        await queue.put(usage_event)
+
+                    limit_event = run_limiter.limit_event(result)
+                    if limit_event:
+                        await queue.put(limit_event)
+
                     if result and getattr(result, "stop_reason", None) == "interrupt":
                         interrupts = getattr(result, "interrupts", [])
                         logger.info("Agent interrupted with %d pending approval(s)", len(interrupts))
@@ -521,6 +545,13 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                 logger.exception("Agent task error session_id=%s (%s): %s", session_id, type(e).__name__, e)
                 await queue.put({"_error": f"{type(e).__name__}: {e}" if str(e) else type(e).__name__})
             finally:
+                run_limiter.stop()
+                await asyncio.to_thread(release_browser_sessions, result)
+                # A failed leg reports the model calls it made, after its _error.
+                if not leg_usage_sent:
+                    usage_event = leg_usage.event()
+                    if usage_event:
+                        await queue.put(usage_event)
                 await queue.put(None)
 
         _agent_tasks[session_id] = asyncio.create_task(_run_agent_task())
@@ -536,9 +567,16 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
             # key (session.id) to scope a batch evaluation to one session —
             # see https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/observability-configure.html.
             span.set_attribute("session.id", session_id)
+            leg_usage = LegUsage(agent)
+            leg_usage_sent = False
             try:
                 result = None
-                stream = agent.stream_async(agent_input, invocation_state={"session_id": session_id, "actor_id": actor_id})
+                run_limiter.start()
+                stream = agent.stream_async(
+                    agent_input,
+                    invocation_state={"session_id": session_id, "actor_id": actor_id},
+                    **run_limiter.stream_kwargs(),
+                )
                 async for event in stream:
                     if guardrail_session:
                         for g_event in guardrail_session.poll() + guardrail_session.observe_stream_event(event):
@@ -577,6 +615,17 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                     for g_event in await guardrail_session.finish(_guardrail_stopped(result)):
                         yield g_event
 
+                # Usage before the interrupt: Loom waits for the approval
+                # as soon as it reads one, holding this stream open.
+                usage_event = leg_usage.event()
+                leg_usage_sent = usage_event is not None
+                if usage_event:
+                    yield usage_event
+
+                limit_event = run_limiter.limit_event(result)
+                if limit_event:
+                    yield limit_event
+
                 if result and getattr(result, "stop_reason", None) == "interrupt":
                     interrupts = getattr(result, "interrupts", [])
                     logger.info("Agent interrupted with %d pending approval(s)", len(interrupts))
@@ -591,6 +640,14 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                 logger.exception("Agent stream error session_id=%s (%s): %s", session_id, type(e).__name__, e)
                 detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
                 yield f"\n\nError: {detail}"
+            finally:
+                run_limiter.stop()
+                await asyncio.to_thread(release_browser_sessions, result)
+            if not leg_usage_sent:
+                # A failed leg still reports the model calls it made.
+                usage_event = leg_usage.event()
+                if usage_event:
+                    yield usage_event
 
 
 def _guardrail_stopped(result: Any) -> bool:
@@ -609,8 +666,9 @@ async def _drain_queue(queue: asyncio.Queue) -> AsyncGenerator[Any, None]:
                 yield {"elicitation": event["_elicitation"]}
                 return
             if "_error" in event:
+                # Not the end: the task's usage event and sentinel follow.
                 yield f"\n\nError: {event['_error']}"
-                break
+                continue
         yield event
 
 
@@ -714,6 +772,9 @@ async def ws_invoke(websocket, context) -> None:
             guardrail_session = _new_guardrail_session(guardrail, session_id)
             if guardrail_session:
                 guardrail_session.start_input(prompt)
+            # This channel carries no per-call limits; the agent's own
+            # ceilings still apply (issue #97).
+            ws_limiter = RunLimiter(effective_limits(data.get("run_limits"), _config.run_limits if _config else None))
 
             # Run agent in executor so we can receive messages concurrently
             loop = asyncio.get_event_loop()
@@ -724,10 +785,14 @@ async def ws_invoke(websocket, context) -> None:
                 # approval hook refuses gated tools for the run instead of
                 # interrupting (see ApprovalHook._check_approval).
                 agent.state.set(NON_INTERACTIVE_STATE_KEY, True)
+                ws_limiter.start()
                 try:
-                    result = agent(p)
+                    result = agent(p, **ws_limiter.stream_kwargs())
                 finally:
+                    ws_limiter.stop()
                     agent.state.delete(NON_INTERACTIVE_STATE_KEY)
+                    # This channel never pauses for approval, so always stop.
+                    release_browser_sessions()
                 run_state["stopped"] = _guardrail_stopped(result)
                 return str(result)
 

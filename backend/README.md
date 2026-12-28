@@ -70,6 +70,9 @@ Runtime configuration is sourced from `etc/environment.sh`:
 | `LOG_LEVEL` | Backend log level | `info` |
 | `LOOM_SESSION_IDLE_TIMEOUT_SECONDS` | Session idle timeout for liveness detection | `300` |
 | `LOOM_SESSION_MAX_LIFETIME_SECONDS` | Maximum session lifetime | `3600` |
+| `LOOM_DEFAULT_MAX_ITERATIONS` | Run-limit ceiling for agents whose owner leaves max iterations unset (issue #97); `0` = no limit | `75` |
+| `LOOM_DEFAULT_TIMEOUT_SECONDS` | Run-limit ceiling for an unset timeout, in seconds; `0` = no limit | `3600` |
+| `LOOM_DEFAULT_MAX_OUTPUT_TOKENS` | Run-limit ceiling for unset output tokens per run; unset = no limit | — |
 | `AWS_REGION` | AWS region for deployments | `us-east-1` |
 | `LOOM_ARTIFACT_BUCKET` | S3 bucket for agent deployment artifacts | — |
 | `LOOM_COGNITO_USER_POOL_ID` | Cognito User Pool ID for user authentication | — |
@@ -79,7 +82,7 @@ Runtime configuration is sourced from `etc/environment.sh`:
 | `LOOM_API_DOCS` | `true` serves the API's documentation at `/api/docs`, `/api/redoc` and `/api/openapi.json`, to anybody. For development | off |
 | `LOOM_REGISTRY_ID` | AWS Agent Registry ID (bootstrap fallback; prefer Settings page configuration) | — |
 | `LOOM_LITELLM_PROXY_BASE_URL` | Default Agent Base URL for a self-hosted LiteLLM proxy (bootstrap fallback; prefer Settings → Models → LiteLLM). Leave unset to disable the LiteLLM provider. | — |
-| `LOOM_LITELLM_DISCOVERY_BASE_URL` | Default Discovery Base URL the backend itself uses for model discovery, if different from `LOOM_LITELLM_PROXY_BASE_URL`. Must be reachable at an address `net_guard` allows: loopback (e.g. a `localhost` SSM tunnel), link-local and metadata addresses are refused | — |
+| `LOOM_LITELLM_DISCOVERY_BASE_URL` | Default Discovery Base URL the backend itself uses for model discovery, if different from `LOOM_LITELLM_PROXY_BASE_URL`. Must be reachable at an address `net_guard` allows: loopback (e.g. a `localhost` SSM tunnel), link-local and metadata addresses are refused; plain `http` is only allowed to a private (VPC-internal) address | — |
 | `LOOM_LITELLM_PROXY_API_KEY` | Default LiteLLM proxy master key (bootstrap fallback; a Settings-page save always overrides this) | — |
 | `LOOM_GUARDRAIL_ID` | Default Bedrock guardrail ID for agents (bootstrap fallback; a Settings → Guardrails save always overrides this). Leave unset to disable. | — |
 | `LOOM_GUARDRAIL_VERSION` | Version of the default guardrail (number or `DRAFT`) | `DRAFT` |
@@ -336,7 +339,6 @@ Write-only audit tables populated by the frontend. `audit_login` records user lo
 | `DELETE` | `/api/agents/{agent_id}?cleanup_aws=true` | Remove agent; optionally initiate async AWS deletion (returns DELETING status) |
 | `DELETE` | `/api/agents/{agent_id}/purge` | Remove agent from local DB only (after AWS deletion confirmed) |
 | `POST` | `/api/agents/{agent_id}/refresh` | Re-fetch metadata from AWS |
-| `POST` | `/api/agents/{agent_id}/redeploy` | Redeploy with current config |
 | `GET` | `/api/agents/roles` | List IAM roles for AgentCore |
 | `GET` | `/api/agents/cognito-pools` | List Cognito user pools |
 | `GET` | `/api/agents/models` | List supported Bedrock models (with display name and group) |

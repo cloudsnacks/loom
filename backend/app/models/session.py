@@ -1,8 +1,9 @@
 """InvocationSession ORM model for storing session containers."""
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Text
 from sqlalchemy.orm import relationship
 from app.db import Base
+from app.services.caller_tools import load_pending, public_calls
 
 
 class InvocationSession(Base):
@@ -20,6 +21,10 @@ class InvocationSession(Base):
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
     user_id = Column(String, nullable=True, index=True)
     hidden_at = Column(DateTime, nullable=True)  # Set when user hides the session from their view
+    groups = Column(Text, nullable=True)  # JSON list snapshot of the user's groups at invoke time
+    # Inline function calls the run is waiting on the caller to answer, with
+    # the run's settings (issue #97); see app/services/caller_tools.py.
+    pending_tool_calls = Column(Text, nullable=True)
 
     # Relationships
     agent = relationship("Agent", back_populates="sessions")
@@ -36,4 +41,5 @@ class InvocationSession(Base):
             "user_id": self.user_id,
             "hidden_at": (self.hidden_at.isoformat() + "Z") if self.hidden_at else None,
             "invocations": [inv.to_dict() for inv in self.invocations] if self.invocations else [],
+            "pending_tool_calls": public_calls(load_pending(self.pending_tool_calls)),
         }

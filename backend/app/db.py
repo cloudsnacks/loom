@@ -67,6 +67,9 @@ def _migrate_add_columns(eng) -> None:
     for any columns that are defined in the ORM but absent from the DB.
     """
     insp = inspect(eng)
+
+    # Added model_id in migrations to update actual schema  to prevent errors/crashes  due to schema mismatch in case of old users
+    
     migrations: list[tuple[str, str, str]] = [
         ("invocations", "prompt_text", "TEXT"),
         ("invocations", "thinking_text", "TEXT"),
@@ -104,8 +107,14 @@ def _migrate_add_columns(eng) -> None:
         ("invocations", "cost_source", "VARCHAR"),
         ("invocations", "request_id", "VARCHAR"),
         ("invocations", "model_id", "VARCHAR"),
+        ("invocations", "cache_read_input_tokens", "INTEGER"),
+        ("invocations", "cache_write_input_tokens", "INTEGER"),
+        ("invocations", "model_calls", "INTEGER"),
+        ("invocations", "usage_source", "VARCHAR"),
+        ("invocations", "model_family", "VARCHAR"),
         ("invocation_sessions", "user_id", "VARCHAR"),
         ("invocation_sessions", "hidden_at", "DATETIME"),
+        ("invocation_sessions", "groups", "VARCHAR"),
         ("agents", "description", "TEXT"),
         ("mcp_servers", "registry_record_id", "VARCHAR"),
         ("mcp_servers", "registry_status", "VARCHAR"),
@@ -148,6 +157,11 @@ def _migrate_add_columns(eng) -> None:
         ("mcp_servers", "oauth2_audience", "VARCHAR"),
         ("managed_roles", "role_type", "VARCHAR DEFAULT 'agent'"),
         ("agents", "code_interpreter_id", "VARCHAR"),
+        ("agents", "browser_id", "VARCHAR"),
+        ("invocation_sessions", "pending_tool_calls", "TEXT"),
+        # Throttle tier (issue #154); NULL for warn and block limits.
+        ("usage_limits", "max_calls", "INTEGER"),
+        ("usage_limits", "per", "VARCHAR"),
         ("agents", "vpc_subnet_ids", "TEXT"),
         ("agents", "vpc_security_group_ids", "TEXT"),
         ("agents", "vpc_config_id", "INTEGER"),

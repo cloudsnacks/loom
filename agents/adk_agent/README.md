@@ -24,6 +24,8 @@ adk_agent/
 │   │   ├── a2a_client.py         # A2A agent client vending (RemoteA2aAgent)
 │   │   ├── memory.py             # AgentCore Memory plugin (MemoryPlugin)
 │   │   ├── approval.py           # HITL/approval policy translation layer
+│   │   ├── tool_input_display.py # Formats a gated call's input for the reviewer (32 KB limit)
+│   │   ├── browser.py            # AgentCore Browser tools
 │   │   └── code_interpreter.py   # AgentCore Code Interpreter tool wrapper
 │   └── telemetry.py        # OTEL instrumentation (TelemetryPlugin)
 ├── tests/
@@ -98,9 +100,13 @@ A2A agents are wrapped using ADK's native `RemoteA2aAgent` + `AgentTool` (`src/i
 
 ### Code Interpreter
 
-`src/integrations/code_interpreter.py` is a lean, ADK-native wrapper built directly on `bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter`, avoiding a dependency on the Strands-coupled `strands-agents-tools` package. Exposes the same six tools as `strands_agent` (execute_code, execute_command, write_files, read_files, list_files, remove_files).
+`src/integrations/code_interpreter.py` is a lean, ADK-native wrapper built directly on `bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter`, with no dependency on the Strands SDK. It exposes the same six `code_interpreter_*` tools as `strands_agent` (execute_code, execute_command, write_files, read_files, list_files, remove_files). When a call fails because its session has ended (900 seconds by default), it starts a new session, retries once, and adds a `note` to the result saying earlier variables and files are gone.
 
-The underlying `CodeInterpreter.invoke()` (used by `execute_code`, `execute_command`, `upload_files`, and raw `invoke()` calls) can return a response whose `"stream"` key is a raw `botocore.eventstream.EventStream` rather than a plain dict. ADK serializes tool results via Pydantic and cannot handle that type (`Unable to serialize unknown type: EventStream`). `AgentCoreCodeInterpreterTools._drain_response()` consumes the stream into a plain dict before returning, matching the behavior of Strands' own `AgentCoreCodeInterpreter._create_tool_result`.
+The underlying `CodeInterpreter.invoke()` (used by `execute_code`, `execute_command`, `upload_files`, and raw `invoke()` calls) can return a response whose `"stream"` key is a raw `botocore.eventstream.EventStream` rather than a plain dict. ADK serializes tool results via Pydantic and cannot handle that type (`Unable to serialize unknown type: EventStream`). `AgentCoreCodeInterpreterTools._drain_response()` consumes the stream into a plain dict before returning.
+
+### Browser
+
+`src/integrations/browser.py` gives the ADK agent the same five browser tools as `strands_agent` (`browser_navigate`, `browser_get_text`, `browser_click`, `browser_type`, `browser_screenshot`), with the same session code: a session per invocation, stopped by `_run_turn` when the turn ends unless it paused for an approval, no new dependencies, `http(s)` only, page text capped at 20,000 characters. See the Strands agent's README for the details. The ADK-specific part is the result shape: text is returned as `text`, and a screenshot as a `types.Part` under `screenshot`, which ADK moves out of the JSON result and LiteLlm sends to the model as an image. A rule naming `browser` gates all five tools.
 
 ### Human-in-the-Loop / Approval Policies
 
@@ -109,9 +115,11 @@ ADK's HITL primitive (`ToolContext.request_confirmation()` + a `require_confirma
 - For tools built by this package, a per-tool-name predicate closure is attached via `FunctionTool(func, require_confirmation=predicate)`.
 - For framework-generated tools (MCP), `apply_confirmation_to_tools()` monkey-patches `check_require_confirmation` directly onto each resolved tool instance, since MCP tool names aren't known until the remote server is queried.
 - `ApprovalPlugin` (registered first in the plugin list) enforces the same policies in `before_tool_callback` for **every** tool call, whatever the tool's class. This is the actual enforcement point: `AgentTool` (how A2A agents are attached) never consulted `check_require_confirmation` itself, so the guarantee can't depend on which ADK version an artifact resolves.
-- Policy rules match each `code_interpreter_*` tool under its own name and under `code_interpreter`, the name Strands uses for its single code interpreter tool, so one rule gates both frameworks.
+- Policy rules match each `code_interpreter_*` tool under its own name and under `code_interpreter`, as the Strands agent does, so one rule gates all six tools in both frameworks.
 
 Approval decisions resume via a synthetic `adk_request_confirmation` FunctionCall in session history, translated in `handler.py` to/from Loom's existing `interruptResponse` wire contract — callers see no difference from `strands_agent`.
+
+The confirmation request carries the call's whole input (`src/integrations/tool_input_display.py`) up to 32 KB. A larger input is flagged as truncated, and the resume path answers `confirmed: false` for it whatever the reviewer chose, because nobody saw all of it.
 
 **Known parity gap:** MCP elicitation (Strands' `ctx.elicit()` / `{"elicitation": ...}` event) and the `{"token_info": ...}` OBO-token-metadata event are not wired for the WebSocket (`ws_invoke`) path — approval policies are applied on that path too (the backend sends them with every prompt), and a tool requiring approval over WebSocket surfaces an error directing the client to fall back to the HTTP `interruptResponse` flow.
 
@@ -140,6 +148,24 @@ The optional top-level `guardrail` config key (same schema as `strands_agent`; a
 **Events and logs:** every intervention/detection is streamed as `{"guardrail": {"mode", "source", "action", "guardrail_id", "guardrail_version", "policies"}}` (WebSocket: `{"type": "guardrail", "content": {...}}`) and written to stdout as one JSON line with `"loom_event": "guardrail_intervention"`, which Loom queries with CloudWatch Logs Insights. `policies` lists only the policy, type/name and action — the trace `match` field (which holds the original matched text/PII) and regex patterns are always dropped, and prompt/response text is never logged.
 
 **IAM:** the agent execution role needs `bedrock:ApplyGuardrail` on the guardrail ARNs (`arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*` in `shared/iac/role.yaml`). This is required for enforce mode too, not only for the standalone API. The guardrail must be in the same region as the model.
+
+### Token Usage and Prompt Caching
+
+**Usage reporting (issue #94):** like the Strands agent, each leg (a prompt or an approval resume) ends with a `{"usage": {"inputTokens", "outputTokens", "cacheReadInputTokens", "cacheWriteInputTokens", "modelCalls"}}` stream event, which Loom sums into the invocation's record.
+- `src/integrations/usage.py` sums `usage_metadata` from the turn's non-partial events. ADK's `LiteLlm` attaches each model call's usage to exactly one final event.
+- LiteLLM's `prompt_tokens` includes cache reads and writes, so they're subtracted out. `inputTokens` is the uncached input, as Bedrock Converse reports it.
+
+**Prompt caching:** the optional top-level `prompt_cache` config key turns on caching, for example `{"enabled": true, "ttl": "5m"}`. Loom writes it at deploy time.
+- For Bedrock Claude models, `LiteLlm` gets `cache_control_injection_points`, one on the system message and one on the latest message. Those are the same places Strands' `auto` strategy uses, so the tools, system prompt and conversation are cached through the tool loop.
+- Other models run uncached, since a non-Claude Bedrock model may reject a cache point.
+- LiteLLM only forwards the TTL to models that support extended TTLs; others use Bedrock's default of 5 minutes.
+
+**Run limits (issue #97):** the optional top-level `run_limits` config key holds the owner's ceilings (`max_iterations`, `timeout_seconds`, `max_output_tokens`), which Loom writes at deploy time. Each invocation's payload may carry `run_limits` too; values above a ceiling are lowered to it.
+- ADK has no turn, time or output-token limit beyond `RunConfig.max_llm_calls`, which raises mid-turn. So `RunLimitsPlugin` (`src/integrations/run_limits.py`) checks all three in `before_model_callback`. When one is reached, it answers in the model's place with a short text response, so the turn ends on a model message, not on a tool result with no reply, and the session stays valid for the next prompt. The handler doesn't stream that text.
+- `max_llm_calls` is set one past `max_iterations` as a backstop. If it fires, `LlmCallsLimitExceededError` is reported as the same limit.
+- The output-token budget reads the leg's measured usage (`LegUsage`). Checks fall between model calls, so a call already under way finishes.
+- A run ended by a limit emits `{"limit_reached": {"limit": ..., "stop_reason": ...}}` after the usage event, using the harness's stop reasons (`max_iterations_exceeded`, `timeout_exceeded`, `max_output_tokens_exceeded`).
+- Limits apply per leg: a prompt, or one approval resume. The current leg's limiter is held in a `ContextVar`, since the runner and its plugin are shared across callers.
 
 ### Observability (OTEL)
 

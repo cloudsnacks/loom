@@ -2,7 +2,8 @@
 import { getBranding } from "@/extensions/registry";
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { navigateToExternal } from "@/lib/navigation";
-import { Send, Plus, Brain, LogOut, Bot, User, X, Loader2, Sun, Moon, RefreshCw, ChevronDown, Wrench, Plug, KeyRound, Unplug, Link2, UserCheck, AlertTriangle, Shield } from "lucide-react";
+import { Send, Plus, Brain, LogOut, Bot, User, X, Loader2, Sun, Moon, RefreshCw, ChevronDown, Wrench, Plug, KeyRound, Unplug, Link2, UserCheck, AlertTriangle, Shield, BarChart3 } from "lucide-react";
+import { MyUsagePanel } from "@/components/MyUsagePanel";
 import { ApprovalRequestBubble } from "@/components/ApprovalDialog";
 import { ElicitationRequestBubble } from "@/components/ElicitationDialog";
 import { Button } from "@/components/ui/button";
@@ -24,6 +25,7 @@ import { listAuthorizerConfigs, checkAuthorizerLinkStatus, getAuthorizerLinkAuth
 import { Input } from "@/components/ui/input";
 import { groupModels } from "@/lib/models";
 import { GuardrailNotice } from "@/components/GuardrailControls";
+import { LimitReachedNotice } from "@/components/RunLimitNotice";
 import { guardrailRefKey, guardrailRefLabel, guardrailSummariesFromDetails, invokableGuardrails } from "@/lib/guardrails";
 import type { GuardrailRef, AgentResponse, SessionResponse, MemoryResponse, MemoryRecordItem, ModelOption, ConnectorInfo } from "@/api/types";
 
@@ -75,11 +77,13 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
   const [queuedPrompt, setQueuedPrompt] = useState<string | null>(null);
   const [input, setInput] = useState("");
+  const [usageWarnings, setUsageWarnings] = useState<string[]>([]);
   // Persist HITL segments per invocation ID so they survive re-fetches
   const hitlSegmentsMap = useRef<Map<string, StreamSegment[]>>(new Map());
 
   // Memory panel state
   const [showMemory, setShowMemory] = useState(false);
+  const [showUsage, setShowUsage] = useState(false);
   const [memories, setMemories] = useState<MemoryResponse[]>([]);
   const [memoryRecords, setMemoryRecords] = useState<MemoryRecordItem[]>([]);
   const [memoryRecordsLoading, setMemoryRecordsLoading] = useState(false);
@@ -502,6 +506,14 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
     if (sessionStart && sessionStart !== lastSessionStartRef.current && selectedAgentId !== null) {
       lastSessionStartRef.current = sessionStart;
       setCurrentSessionId(sessionStart.session_id);
+      if (sessionStart.usage_warnings && sessionStart.usage_warnings.length > 0) {
+        setUsageWarnings(sessionStart.usage_warnings);
+        for (const warning of sessionStart.usage_warnings) {
+          toast.warning(warning, { duration: 6000 });
+        }
+      } else {
+        setUsageWarnings([]);
+      }
       // Use the backend's authoritative user_id for future session queries
       if (sessionStart.user_id && sessionStart.user_id !== backendUserId) {
         setBackendUserId(sessionStart.user_id);
@@ -545,7 +557,7 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
         const capturedPending = pendingPromptRef.current;
         const capturedToolNames = toolNamesRef.current.length > 0 ? [...toolNamesRef.current] : undefined;
         const capturedHitlSegments = segmentsRef.current.filter(
-          s => s.type === "tool_use" || s.type === "approval_request" || s.type === "approval_resolved" || s.type === "elicitation_request" || s.type === "guardrail"
+          s => s.type === "tool_use" || s.type === "approval_request" || s.type === "approval_resolved" || s.type === "elicitation_request" || s.type === "guardrail" || s.type === "limit_reached"
         );
         getSession(selectedAgentId, sessionId)
           .then((session) => {
@@ -684,6 +696,7 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
     setCurrentSessionId(null);
     setPendingPrompt(null);
     setQueuedPrompt(null);
+    setUsageWarnings([]);
     lastSessionEndRef.current = null;
     lastSessionStartRef.current = null;
     if (selectedAgentId !== null) {
@@ -712,6 +725,7 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
       setPendingPrompt(saved?.pendingPrompt ?? null);
       setQueuedPrompt(null);
       setCurrentSessionId(saved?.currentSessionId ?? null);
+      setUsageWarnings([]);
       // Reset so the sessionEnd effect re-fires for the restored agent
       lastSessionEndRef.current = null;
       setSelectedAgentId(id);
@@ -742,6 +756,7 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
         setMessages(msgs);
         setCurrentSessionId(sessionId);
         setPendingPrompt(null);
+        setUsageWarnings([]);
       } catch {
         // silently fail
       }
@@ -950,7 +965,7 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
                 variant="outline"
                 size="sm"
                 className="w-full gap-2"
-                onClick={() => setShowMemory((v) => !v)}
+                onClick={() => { setShowUsage(false); setShowMemory((v) => !v); }}
               >
                 <Brain className="h-3.5 w-3.5" />
                 My Memory
@@ -968,6 +983,13 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
                 </span>
               </div>
               <div className="flex items-center gap-1">
+                <button
+                  onClick={() => { setShowMemory(false); setShowUsage((v) => !v); }}
+                  className={`transition-colors ${showUsage ? "text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+                  title="My usage"
+                >
+                  <BarChart3 className="h-3.5 w-3.5" />
+                </button>
                 <button
                   onClick={toggleTheme}
                   className="text-muted-foreground hover:text-foreground transition-colors"
@@ -1026,6 +1048,26 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
                   )}
                 </div>
               </div>
+
+              {/* Usage warnings banner */}
+              {usageWarnings.length > 0 && (
+                <div className="bg-amber-500/10 border-b border-amber-500/20 px-6 py-2.5 flex items-start gap-2.5 text-xs text-amber-700 dark:text-amber-300 shrink-0">
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <div className="flex-1 space-y-0.5">
+                    {usageWarnings.map((w, idx) => (
+                      <p key={idx} className="font-medium">{w}</p>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setUsageWarnings([])}
+                    className="text-amber-600/70 hover:text-amber-700 dark:text-amber-400/70 dark:hover:text-amber-300 transition-colors ml-2"
+                    title="Dismiss warning"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
 
               {/* Messages */}
               <div className="flex-1 overflow-y-auto relative">
@@ -1479,6 +1521,7 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
             onClose={() => setShowMemory(false)}
           />
         )}
+        {showUsage && <MyUsagePanel asUser={viewAsUser} onClose={() => setShowUsage(false)} />}
       </div>
     </div>
   );
@@ -1573,6 +1616,8 @@ function StreamingBubble({
               blocks.push(<ElicitationRequestBubble key={`elicit-${i}`} data={seg.data} onRespond={onElicitationRespond} />);
             } else if (seg.type === "guardrail") {
               blocks.push(<GuardrailNotice key={`guardrail-${i}`} event={seg.data} />);
+            } else if (seg.type === "limit_reached") {
+              blocks.push(<LimitReachedNotice key={`limit-${i}`} event={seg.data} limits={seg.limits} />);
             } else {
               blocks.push(
                 <ReactMarkdown
@@ -1668,6 +1713,7 @@ function MessageBubble({
                 if (seg.type === "approval_request") return <ApprovalRequestBubble key={`h-approval-${i}`} data={seg.data} resolved />;
                 if (seg.type === "elicitation_request") return <ElicitationRequestBubble key={`h-elicit-${i}`} data={seg.data} resolved resolvedSummary={seg.resolvedSummary} />;
                 if (seg.type === "guardrail") return <GuardrailNotice key={`h-guardrail-${i}`} event={seg.data} />;
+                if (seg.type === "limit_reached") return <LimitReachedNotice key={`h-limit-${i}`} event={seg.data} limits={seg.limits} />;
                 return null;
               })}
             </div>
