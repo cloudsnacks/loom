@@ -59,6 +59,11 @@ sync. We merge, never rebase.
 | `backend/app/routers/registry.py` | A router dependency that notes who is making the request, for the database registry's audit trail | Yes, with `services/registry_db.py` |
 | `backend/app/models/__init__.py` | Imports the registry record models, so their tables are created | Yes, with `services/registry_db.py` |
 | `backend/requirements.txt` | Adds `psycopg[binary]` next to `psycopg2-binary`. SQLAlchemy 2.1 maps a bare `postgresql://` URL to psycopg 3, so without it the backend exits at import unless the URL names `+psycopg2` | Yes, on its own |
+| `backend/app/routers/admin.py`, `backend/tests/test_admin_audit.py` | An audit entry's user is the signed-in one and its time the server's; what the body says of them is ignored, so the console needs no change. Its texts are one line of at most 200 characters, and a page view lasts at most a day | Yes, on its own |
+| `backend/app/main.py`, `backend/README.md` | `/api/docs`, `/api/redoc` and `/api/openapi.json` are served only with `LOOM_API_DOCS=true` | Yes, on its own |
+| `backend/app/routers/auth.py` | `POST /api/auth/token` gives its database connection back before it asks the provider, and at most 10 exchanges wait for the provider at once; the next is answered 429. The provider's answer is escaped and cut in the log | Yes, on its own |
+| `backend/app/dependencies/auth.py` | Why a token was refused is escaped and cut in the log, since the reason can repeat what the token says | Yes, on its own |
+| `backend/app/services/net_guard.py`, `backend/tests/test_net_guard.py` | `guarded_get` and `guarded_post` follow a redirect only on the same scheme, host and port. A registered server that redirects elsewhere has to be registered at that address | Yes, on its own |
 
 ## New files
 
@@ -92,3 +97,4 @@ sync. We merge, never rebase.
 | `frontend/tests/registryEvents.test.ts` | Tests for `lib/registryEvents.ts` |
 | `backend/app/services/userinfo.py` | Reads the provider's `userinfo_endpoint` (https, from discovery) with the caller's access token, accepts the answer only for the token's own `sub`, and keeps it until the token expires. Any failure gives no claims: no groups, and the user name falls back to `sub` |
 | `backend/tests/test_userinfo.py` | Tests for the above |
+| `backend/tests/test_request_limits.py` | Tests for the code exchange, `LOOM_API_DOCS` and what a token leaves in the log |

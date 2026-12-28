@@ -401,7 +401,8 @@ def authenticate_bearer_token(token: str, connection: "Request | WebSocket") -> 
             )
             return _build_user_from_external_claims(claims, active_idp, token)
         except Exception as e:
-            logger.warning("External IdP validation failed (jwks_uri=%s, issuer=%s, audience=%s): %s",
+            # Modified by cloudsnacks (FORK_PATCHES.md): %r, since the error can repeat what the token says.
+            logger.warning("External IdP validation failed (jwks_uri=%s, issuer=%s, audience=%s): %.500r",
                            active_idp["jwks_uri"], issuer,
                            active_idp.get("audience") or active_idp.get("client_id"), e)
             # Fall through to Cognito if external validation fails
@@ -412,7 +413,7 @@ def authenticate_bearer_token(token: str, connection: "Request | WebSocket") -> 
     try:
         claims = validate_cognito_token(token, user_pool_id, region)
     except Exception as e:
-        logger.warning("Invalid token: %s", e)
+        logger.warning("Invalid token: %.500r", e)
         raise HTTPException(status_code=401, detail="Invalid or expired token") from e
 
     groups: list[str] = claims.get("cognito:groups", [])
@@ -542,7 +543,7 @@ def get_current_user_token(request: Request) -> str | None:
             logger.debug("Validated user token for sub=%s", claims.get("sub"))
             return token
         except Exception as e:
-            logger.warning("Invalid user token: %s", e)
+            logger.warning("Invalid user token: %.500r", e)
             return None
 
     return None
@@ -579,5 +580,5 @@ def get_token_claims(request: Request) -> dict[str, Any] | None:
     try:
         return validate_cognito_token(token, user_pool_id, region)
     except Exception as e:
-        logger.warning("Invalid user token: %s", e)
+        logger.warning("Invalid user token: %.500r", e)
         return None

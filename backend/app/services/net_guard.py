@@ -263,6 +263,12 @@ def safe_post(
     return _safe_request("POST", url, data=data, headers=headers, timeout=timeout)
 
 
+# Modified by cloudsnacks (FORK_PATCHES.md)
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parsed = httpx.URL(url)
+    return parsed.scheme, parsed.host.lower(), parsed.port or {"http": 80, "https": 443}.get(parsed.scheme)
+
+
 def _guarded_request(
     method: str,
     url: str,
@@ -278,7 +284,8 @@ def _guarded_request(
     always blocks cloud metadata, loopback, link-local, multicast, reserved,
     and unspecified addresses. Each redirect hop is independently validated
     before being followed — the initial target passing validation does not
-    grant a later redirect target a pass.
+    grant a later redirect target a pass. A redirect to another scheme, host
+    or port is not followed at all.
     """
     current_url = url
     with httpx.Client(timeout=timeout) as client:
@@ -295,7 +302,15 @@ def _guarded_request(
             location = resp.headers.get("location")
             if not location:
                 return resp
-            current_url = str(httpx.URL(current_url).join(location))
+            target = str(httpx.URL(current_url).join(location))
+            # Modified by cloudsnacks (FORK_PATCHES.md): the request and its credentials are for the
+            # registered server, so they go to no other scheme, host or port.
+            if _origin(target) != _origin(url):
+                scheme, host, port = _origin(target)
+                raise SSRFBlockedError(
+                    f"{url!r} redirects to another server ({scheme}://{host}:{port}); register the address it should be called at"
+                )
+            current_url = target
         raise SSRFBlockedError(f"Exceeded maximum redirect count ({_MAX_REDIRECTS}) fetching {url!r}")
 
 

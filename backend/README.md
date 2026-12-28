@@ -76,6 +76,7 @@ Runtime configuration is sourced from `etc/environment.sh`:
 | `LOOM_COGNITO_REGION` | Region of the Cognito pool | `AWS_REGION` |
 | `LOOM_COGNITO_USER_CLIENT_ID` | Cognito user app client ID (auto-included in agent `allowedClients` on deploy) | — |
 | `LOOM_ALLOWED_ORIGINS` | Comma-separated additional CORS origins for deployed environments | — |
+| `LOOM_API_DOCS` | `true` serves the API's documentation at `/api/docs`, `/api/redoc` and `/api/openapi.json`, to anybody. For development | off |
 | `LOOM_REGISTRY_ID` | AWS Agent Registry ID (bootstrap fallback; prefer Settings page configuration) | — |
 | `LOOM_LITELLM_PROXY_BASE_URL` | Default Agent Base URL for a self-hosted LiteLLM proxy (bootstrap fallback; prefer Settings → Models → LiteLLM). Leave unset to disable the LiteLLM provider. | — |
 | `LOOM_LITELLM_DISCOVERY_BASE_URL` | Default Discovery Base URL the backend itself uses for model discovery, if different from `LOOM_LITELLM_PROXY_BASE_URL`. Must be reachable at an address `net_guard` allows: loopback (e.g. a `localhost` SSM tunnel), link-local and metadata addresses are refused | — |

@@ -1,6 +1,7 @@
+# Modified by cloudsnacks (FORK_PATCHES.md): audit entries take the user and the time from the server.
 """Admin dashboard endpoints for audit logging and usage analytics."""
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
@@ -20,10 +21,10 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 # ---------------------------------------------------------------------------
 # Pydantic request/response schemas
 # ---------------------------------------------------------------------------
+# Modified by cloudsnacks (FORK_PATCHES.md): who and when are not read from the body. The user is
+# the signed-in one and the time the server's; a client that still sends them is not refused.
 class AuditLoginRequest(BaseModel):
-    user_id: str
     browser_session_id: str
-    logged_in_at: Optional[str] = None
 
 
 class AuditLoginResponse(BaseModel):
@@ -34,12 +35,10 @@ class AuditLoginResponse(BaseModel):
 
 
 class AuditActionRequest(BaseModel):
-    user_id: str
     browser_session_id: str
     action_category: str
     action_type: str
     resource_name: Optional[str] = None
-    performed_at: Optional[str] = None
 
 
 class AuditActionResponse(BaseModel):
@@ -53,10 +52,8 @@ class AuditActionResponse(BaseModel):
 
 
 class AuditPageViewRequest(BaseModel):
-    user_id: str
     browser_session_id: str
     page_name: str
-    entered_at: str
     duration_seconds: Optional[int] = None
 
 
@@ -78,6 +75,20 @@ def _dt_to_iso(dt: datetime | None) -> str:
     return dt.isoformat() + "Z" if not dt.isoformat().endswith("Z") else dt.isoformat()
 
 
+# Modified by cloudsnacks (FORK_PATCHES.md)
+_MAX_TEXT = 200
+_MAX_DURATION_SECONDS = 24 * 60 * 60
+
+
+def _audit_text(value: str) -> str:
+    """One short line of what can be seen. Cut and not refused, so the event is still recorded."""
+    return "".join(c if c.isprintable() else " " for c in value[:_MAX_TEXT])
+
+
+def _audit_user(user: UserInfo) -> str:
+    return user.username or user.sub
+
+
 def _parse_dt(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -95,11 +106,9 @@ def create_audit_login(
 ) -> dict:
     """Record a user login event."""
     login = AuditLogin(
-        user_id=request.user_id,
-        browser_session_id=request.browser_session_id,
+        user_id=_audit_user(user),
+        browser_session_id=_audit_text(request.browser_session_id),
     )
-    if request.logged_in_at:
-        login.logged_in_at = _parse_dt(request.logged_in_at)
     db.add(login)
     db.commit()
     db.refresh(login)
@@ -147,14 +156,12 @@ def create_audit_action(
 ) -> dict:
     """Record a user action event."""
     action = AuditAction(
-        user_id=request.user_id,
-        browser_session_id=request.browser_session_id,
-        action_category=request.action_category,
-        action_type=request.action_type,
-        resource_name=request.resource_name,
+        user_id=_audit_user(user),
+        browser_session_id=_audit_text(request.browser_session_id),
+        action_category=_audit_text(request.action_category),
+        action_type=_audit_text(request.action_type),
+        resource_name=None if request.resource_name is None else _audit_text(request.resource_name),
     )
-    if request.performed_at:
-        action.performed_at = _parse_dt(request.performed_at)
     db.add(action)
     db.commit()
     db.refresh(action)
@@ -207,12 +214,16 @@ def create_audit_pageview(
     db: Session = Depends(get_db),
 ) -> dict:
     """Record a page view event."""
+    duration = request.duration_seconds
+    if duration is not None:
+        duration = min(max(duration, 0), _MAX_DURATION_SECONDS)
     pv = AuditPageView(
-        user_id=request.user_id,
-        browser_session_id=request.browser_session_id,
-        page_name=request.page_name,
-        entered_at=_parse_dt(request.entered_at),
-        duration_seconds=request.duration_seconds,
+        user_id=_audit_user(user),
+        browser_session_id=_audit_text(request.browser_session_id),
+        page_name=_audit_text(request.page_name),
+        # A page view is reported when the page is left.
+        entered_at=datetime.utcnow() - timedelta(seconds=duration or 0),
+        duration_seconds=duration,
     )
     db.add(pv)
     db.commit()

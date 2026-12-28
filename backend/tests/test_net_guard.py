@@ -1,3 +1,4 @@
+# Modified by cloudsnacks (FORK_PATCHES.md): redirects to another server are not followed.
 """Tests for the SSRF-safe outbound fetcher used for OAuth2/OIDC well-known
 and token-endpoint calls (mcp.py / a2a.py). These calls are attacker
 influenced: an MCP server or A2A agent registration supplies the well-known
@@ -225,27 +226,39 @@ class TestGuardedGetPost(unittest.TestCase):
             with self.assertRaises(SSRFBlockedError):
                 guarded_get("http://example.com/mcp")
 
-    def test_redirect_to_allowed_private_target_is_followed(self) -> None:
-        with patch("socket.getaddrinfo") as mock_resolve, \
+    def _send(self, method, url: str, answers: list[MagicMock]) -> list:
+        """Calls url with credentials and returns the requests that were sent."""
+        with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, None, None, None, ("10.0.0.9", 80))]), \
              patch("httpx.Client") as mock_client_cls:
-            def _resolve(hostname, *_args, **_kwargs):
-                if hostname == "gateway.internal":
-                    return [(socket.AF_INET, None, None, None, ("10.0.0.9", 80))]
-                if hostname == "backend.internal":
-                    return [(socket.AF_INET, None, None, None, ("10.0.0.10", 80))]
-                raise AssertionError(f"unexpected resolve for {hostname}")
-            mock_resolve.side_effect = _resolve
-
             mock_client = MagicMock()
             mock_client_cls.return_value.__enter__.return_value = mock_client
-            redirect_resp = MagicMock(status_code=302, is_redirect=True)
-            redirect_resp.headers = {"location": "http://backend.internal/mcp"}
-            final_resp = MagicMock(status_code=200, is_redirect=False)
-            mock_client.send.side_effect = [redirect_resp, final_resp]
+            mock_client.send.side_effect = answers
+            try:
+                method(url, headers={"Authorization": "Bearer t", "x-api-key": "k"})
+            finally:
+                self.sent = [call.args[0] for call in mock_client.send.call_args_list]
+        return self.sent
 
-            resp = guarded_get("http://gateway.internal/mcp")
-            self.assertEqual(resp.status_code, 200)
-            self.assertEqual(mock_client.send.call_count, 2)
+    def test_redirect_on_the_same_server_is_followed(self) -> None:
+        for location in ("/v2/mcp", "http://GATEWAY.internal/v2/mcp", "http://gateway.internal:80/v2/mcp"):
+            for method in (guarded_get, guarded_post):
+                with self.subTest(location=location, method=method.__name__):
+                    redirect = MagicMock(status_code=307, is_redirect=True, headers={"location": location})
+                    sent = self._send(method, "http://gateway.internal/mcp", [redirect, MagicMock(status_code=200, is_redirect=False)])
+                    self.assertEqual([r.url.path for r in sent], ["/mcp", "/v2/mcp"])
+                    self.assertEqual(sent[1].headers["authorization"], "Bearer t")
+
+    def test_redirect_to_another_scheme_host_or_port_is_not_followed(self) -> None:
+        for location in (
+            "http://backend.internal/mcp", "//backend.internal/mcp", "https://gateway.internal/mcp", "http://gateway.internal:8080/mcp",
+            "http://gateway.internal@backend.internal/mcp",
+        ):
+            for method in (guarded_get, guarded_post):
+                with self.subTest(location=location, method=method.__name__):
+                    redirect = MagicMock(status_code=302, is_redirect=True, headers={"location": location})
+                    with self.assertRaisesRegex(SSRFBlockedError, "redirects to another server"):
+                        self._send(method, "http://gateway.internal/mcp", [redirect, MagicMock(status_code=200, is_redirect=False)])
+                    self.assertEqual(len(self.sent), 1)
 
     def test_exceeds_max_redirects_raises(self) -> None:
         with patch("socket.getaddrinfo") as mock_resolve, \
