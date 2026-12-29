@@ -9,9 +9,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: upstream-sync
-
 jobs:
   # Runs no code of upstream's, since its token can write.
   offer:
@@ -35,11 +32,13 @@ jobs:
   tests:
     needs: offer
     if: needs.offer.outputs.head
+    permissions:
+      contents: read
     uses: ./.github/workflows/tests.yml
     with:
       ref: ${{ needs.offer.outputs.head }}
 
-  # A pull request that a workflow opened starts no other workflow, so the outcome is written on its commit.
+  # Tests on a pull request that a workflow opened wait for somebody's approval, so the outcome of the job above is written on its commit.
   report:
     needs: [offer, tests]
     if: always() && needs.offer.outputs.head

@@ -48,7 +48,10 @@ $(while read -r file; do echo "- \`$file\`"; done <<<"$conflicts")
 FORK_PATCHES.md says why the fork changed each of them."
 fi
 
-git push --quiet origin "$branch"
+git push --quiet origin "$branch" || {
+  say "The branch could not be pushed. A workflow's token may not push workflow files that are new or changed upstream: merge \`$new\` by hand then."
+  exit 1
+}
 url=$(gh pr create --base main --head "$branch" --title "$title" --body "$body")
 say "$url: $title"
 [ -z "$conflicts" ] || exit 1
