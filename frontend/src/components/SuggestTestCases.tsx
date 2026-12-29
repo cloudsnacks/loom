@@ -5,6 +5,7 @@ import { ApiError } from "@/api/client";
 import { createTestCase, suggestTestCases } from "@/api/evaluations";
 import type { SuggestedTestCase } from "@/api/types";
 import { ExpectedTools } from "@/components/ExpectedTools";
+import { withNewDrafts } from "@/lib/evaluations";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -42,10 +43,16 @@ export function SuggestTestCases({ agentId, tools, beforeRun, writing, onWriting
     onWriting(true);
     setError(null);
     try {
-      const written = await suggestTestCases(agentId, wish, seen.current.slice(-50));
+      const questions = new Set([...seen.current, ...(drafts ?? []).map((d) => d.prompt)]);
+      const written = await suggestTestCases(agentId, wish, [...questions].slice(-50));
       if (!open.current) return;
       seen.current.push(...written.map((d) => d.prompt));
-      setDrafts(written.map((d) => ({ ...d, key: nextKey.current++, keep: d.expected_response.trim() !== "" })));
+      if (written.length === 0) {
+        setError("The model had no suggestion. Say what you want to test, or try again.");
+        return;
+      }
+      const added = written.map((d) => ({ ...d, key: nextKey.current++, keep: d.expected_response.trim() !== "" }));
+      setDrafts((all) => withNewDrafts(all ?? [], added));
     } catch (e) {
       if (open.current) setError(
         // Without a sentence of the backend's, such as a gateway that gave up, there is only a status or a lost connection.
@@ -56,8 +63,9 @@ export function SuggestTestCases({ agentId, tools, beforeRun, writing, onWriting
     }
   };
 
+  // Who changes a draft wants it, so it is ticked, which also keeps it when others come.
   const change = (key: number, part: Partial<Draft>) =>
-    setDrafts((all) => all && all.map((d) => (d.key === key ? { ...d, ...part } : d)));
+    setDrafts((all) => all && all.map((d) => (d.key === key ? { ...d, keep: true, ...part } : d)));
 
   const chosen = (drafts ?? []).filter((d) => d.keep);
   const unfinished = chosen.some((d) => !d.name.trim() || !d.prompt.trim());
@@ -106,10 +114,9 @@ export function SuggestTestCases({ agentId, tools, beforeRun, writing, onWriting
       </form>
       {writing && <p role="status" className="text-xs text-muted-foreground">A model is writing. This can take up to two minutes.</p>}
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
-      {drafts && drafts.length === 0 && !busy && <p className="text-xs text-muted-foreground">The model had no suggestion. Say what you want to test, or try again.</p>}
-      {drafts && drafts.length > 0 && (
+      {drafts && (
         <>
-          <p className="text-xs font-medium">A model wrote these. Check the right answers before you keep them: it can be wrong.</p>
+          <p className="text-xs font-medium">A model wrote these. Check the right answers before you keep them: it can be wrong. "Suggest others" replaces only those without a tick.</p>
           {beforeRun && <p className="text-xs text-muted-foreground">{beforeRun}</p>}
           <ul className="flex flex-col gap-2">
             {drafts.map((d) => (
@@ -144,12 +151,10 @@ export function SuggestTestCases({ agentId, tools, beforeRun, writing, onWriting
       {drafts && (
         <div className="flex justify-end gap-2">
           <Button size="sm" variant="ghost" disabled={saving} onClick={onClose}>Cancel</Button>
-          {drafts.length > 0 && (
-            <Button size="sm" disabled={busy || chosen.length === 0 || unfinished} onClick={() => void keep()} className="gap-1.5">
-              {saving && <Loader2 className="h-3 w-3 animate-spin" />}
-              Keep {chosen.length}
-            </Button>
-          )}
+          <Button size="sm" disabled={busy || chosen.length === 0 || unfinished} onClick={() => void keep()} className="gap-1.5">
+            {saving && <Loader2 className="h-3 w-3 animate-spin" />}
+            Keep {chosen.length}
+          </Button>
         </div>
       )}
     </div>
