@@ -162,6 +162,21 @@ class EvaluationSetup(BaseModel):
     checks_tools: bool = False
     tools: List[str] = []
     before_run: Optional[str] = None
+    suggests: bool = False
+
+
+class SuggestRequest(BaseModel):
+    """What a person wants to test, and the questions of drafts that they have seen already."""
+    wish: str = Field("", max_length=2000)
+    seen: List[str] = Field(default_factory=list, max_length=50)
+
+
+class SuggestedTestCaseResponse(BaseModel):
+    name: str
+    prompt: str
+    expected_response: str
+    expected_tools: List[str]
+    evaluator_ids: List[str]
 
 
 class TestCaseRequest(BaseModel):
@@ -443,12 +458,12 @@ def _person_verdict(run: "EvaluationRun") -> Optional[PersonVerdict]:
     return PersonVerdict(verdict=run.person_verdict, by=run.person_verdict_by, at=(at.isoformat() + "Z") if at else None)
 
 
-def _from_backend(agent: Agent, method: str) -> Any:
+def _from_backend(agent: Agent, method: str, *args: Any) -> Any:
     """What the agent's backend says; 502 when it can't, None when it doesn't have the method."""
     backend, ref = evaluation_backend_for(agent)
     asked = getattr(backend, method, None)
     try:
-        return asked(ref) if asked else None
+        return asked(ref, *args) if asked else None
     except Exception as exc:
         logger.warning("Backend %s failed at %s: %s", backend.kind, method, exc)
         reason = str(exc) if isinstance(exc, BackendError) else "it did not answer as expected"
@@ -486,7 +501,26 @@ def get_evaluation_setup(
         checks_tools=True,
         tools=list(_from_backend(agent, "tools") or ()),
         before_run=_from_backend(agent, "before_run") or None,
+        suggests=getattr(backend, "suggest_test_cases", None) is not None,
     )
+
+
+@router.post("/{agent_id}/evaluations/suggest", response_model=List[SuggestedTestCaseResponse])
+def suggest_test_cases(
+    agent_id: int,
+    request: SuggestRequest,
+    user: UserInfo = Depends(require_scopes("agent:write")),
+    db: Session = Depends(get_db),
+) -> List[SuggestedTestCaseResponse]:
+    """Drafts of test cases, written by the agent's backend. Nothing is saved."""
+    agent = get_agent_or_404(agent_id, db, user)
+    if not evaluated_elsewhere(agent) or getattr(evaluation_backend_for(agent)[0], "suggest_test_cases", None) is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail="Test cases can't be suggested for this agent")
+    existing = [prompt for (prompt,) in db.query(EvaluationTestCase.prompt).filter(EvaluationTestCase.agent_id == agent_id)]
+    # The answer can take minutes, for which no database connection is held.
+    db.close()
+    drafts = _from_backend(agent, "suggest_test_cases", request.wish.strip(), existing + request.seen)
+    return [SuggestedTestCaseResponse(**asdict(draft)) for draft in drafts]
 
 
 @router.get("/{agent_id}/evaluations/evaluators", response_model=List[EvaluatorInfo])

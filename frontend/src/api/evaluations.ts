@@ -10,6 +10,7 @@ import type {
   EvaluationTestCaseRequest,
   RunAllResponse,
   RunTestCaseResponse,
+  SuggestedTestCase,
   TestCaseRunDetailResponse,
   TestCaseRunSummary,
 } from "./types";
@@ -42,6 +43,14 @@ export function getEvaluatedExchange(agentId: number, traceId: string): Promise<
 /** Modified by cloudsnacks (FORK_PATCHES.md): who scores this agent's test cases, and what to know before a run. */
 export function getEvaluationSetup(agentId: number): Promise<EvaluationSetup> {
   return apiFetch<EvaluationSetup>(`/api/agents/${agentId}/evaluations/setup`);
+}
+
+/** Modified by cloudsnacks (FORK_PATCHES.md): drafts of test cases, which can take a minute. Nothing is saved. */
+export function suggestTestCases(agentId: number, wish: string, seen: string[]): Promise<SuggestedTestCase[]> {
+  return apiFetch<SuggestedTestCase[]>(`/api/agents/${agentId}/evaluations/suggest`, {
+    method: "POST",
+    body: JSON.stringify({ wish, seen }),
+  });
 }
 
 /** Evaluators available to pick for a test case (built-in + any custom). */

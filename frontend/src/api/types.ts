@@ -1578,6 +1578,17 @@ export interface EvaluationSetup {
   tools: string[];
   /** What a person has to agree to before a run starts. */
   before_run: string | null;
+  /** Whether it can write drafts of test cases. */
+  suggests: boolean;
+}
+
+/** Modified by cloudsnacks (FORK_PATCHES.md): a draft of a test case; without a right answer when its writer doesn't know it. */
+export interface SuggestedTestCase {
+  name: string;
+  prompt: string;
+  expected_response: string;
+  expected_tools: string[];
+  evaluator_ids: string[];
 }
 
 /** How a test case's runs are scored: on-demand Evaluate calls, or one batch evaluation job. */

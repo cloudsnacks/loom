@@ -41,6 +41,8 @@ class ScoringBackend:
         self.can = {Capability.INVOKE, Capability.EVALUATIONS}
         self.started: list[tuple[BackendRef, list[seam.EvaluationRequest], seam.EvaluationCaller]] = []
         self.stopped: list[int] = []
+        self.wished: list[tuple] = []
+        self.held = lambda: False
         self.fails: dict[str, Exception] = {}
 
     def capabilities(self) -> Capabilities:
@@ -65,6 +67,12 @@ class ScoringBackend:
     def before_run(self, ref):
         self._at("before_run")
         return "This agent can change files."
+
+    def suggest_test_cases(self, ref, wish, existing):
+        self._at("suggest")
+        self.wished.append((ref.get("name"), wish, list(existing), self.held()))
+        return [seam.SuggestedTestCase("capital", "What is the capital of France?", ("right",), "Paris", ("search",)),
+                seam.SuggestedTestCase("news", "What happened today?", ("right",))]
 
     def start_evaluations(self, ref, runs, caller):
         self._at("start")
@@ -137,7 +145,8 @@ class TestBackendEvaluations(unittest.TestCase):
 
     def test_the_backend_says_what_there_is_to_choose(self) -> None:
         self.assertEqual(self.client.get(f"{self.url}/setup").json(), {
-            "scored_by": "Fake", "checks_tools": True, "tools": ["search", "read"], "before_run": "This agent can change files."})
+            "scored_by": "Fake", "checks_tools": True, "tools": ["search", "read"], "before_run": "This agent can change files.",
+            "suggests": True})
         self.assertEqual(self.client.get(f"{self.url}/evaluators").json()[0], {
             "id": "right", "name": "Right answer", "description": "Does it say what was expected?", "type": None, "group": "Answer"})
         self.assertEqual(self.client.get(self.url).json(), {"online": [], "batch": []})
@@ -148,6 +157,32 @@ class TestBackendEvaluations(unittest.TestCase):
         with patch.object(ScoringBackend, "tools", None), patch.object(ScoringBackend, "before_run", None):
             setup = self.client.get(f"{self.url}/setup").json()
         self.assertEqual((setup["checks_tools"], setup["tools"], setup["before_run"]), (True, [], None))
+
+    def test_suggestions_are_drafts_and_nothing_is_saved(self) -> None:
+        self._case(prompt="What is 1 + 1?")
+        self.backend.held = lambda: self.db.in_transaction()
+        drafts = self.client.post(f"{self.url}/suggest", json={"wish": "  geography ", "seen": ["Where is Rome?"]})
+        self.assertEqual(drafts.json(), [
+            {"name": "capital", "prompt": "What is the capital of France?", "expected_response": "Paris", "expected_tools": ["search"], "evaluator_ids": ["right"]},
+            {"name": "news", "prompt": "What happened today?", "expected_response": "", "expected_tools": [], "evaluator_ids": ["right"]}])
+        self.assertEqual(self.backend.wished, [("helper", "geography", ["What is 1 + 1?", "Where is Rome?"], False)])
+        self.assertEqual(self.db.query(EvaluationTestCase).count(), 1)
+
+    def test_who_may_ask_for_suggestions_and_when_there_are_none(self) -> None:
+        url = f"{self.url}/suggest"
+        self.assertEqual(self.client.post(url, json={"wish": "x" * 2001}).status_code, 422)
+        self.backend.fails = {"suggest": BackendError("The model is busy.")}
+        failed = self.client.post(url, json={})
+        self.assertEqual((failed.status_code, failed.json()["detail"]), (502, "Fake: The model is busy."))
+        for user in (STRANGER, UserInfo(sub="4", username="reader", groups=GROUPS, scopes={"agent:read"})):
+            self.user = user
+            self.assertEqual(self.client.post(url, json={}).status_code, 403)
+        self.user = ADA
+        with patch.object(ScoringBackend, "suggest_test_cases", None):
+            self.assertFalse(self.client.get(f"{self.url}/setup").json()["suggests"])
+            self.assertEqual(self.client.post(url, json={}).status_code, 409)
+        self.assertEqual(self.client.post(f"/api/agents/{self._agent('agentcore', 'aws').id}/evaluations/suggest", json={}).status_code, 409)
+        self.assertEqual(self.backend.wished, [])
 
     def test_a_backend_that_fails_says_so_only_with_its_own_words(self) -> None:
         self.backend.fails = {"before_run": BackendError("the agent is gone"), "evaluators": KeyError("secret-detail")}
@@ -290,7 +325,7 @@ class TestBackendEvaluations(unittest.TestCase):
 
     def test_an_agent_on_agentcore_keeps_its_own(self) -> None:
         url = f"/api/agents/{self._agent('agentcore', 'aws-AbCdEf1234').id}/evaluations"
-        self.assertEqual(self.client.get(f"{url}/setup").json(), {"scored_by": "AgentCore", "checks_tools": False, "tools": [], "before_run": None})
+        self.assertEqual(self.client.get(f"{url}/setup").json(), {"scored_by": "AgentCore", "checks_tools": False, "tools": [], "before_run": None, "suggests": False})
         case = CASE | {"evaluator_ids": ["Builtin.Correctness"]}
         self.assertEqual(self.client.post(f"{url}/test-cases", json=case).status_code, 422)
         made = self.client.post(f"{url}/test-cases", json=case | {"expected_tools": []})

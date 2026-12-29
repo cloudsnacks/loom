@@ -50,6 +50,20 @@ class Evaluator:
 
 
 @dataclass(frozen=True)
+class SuggestedTestCase:
+    """A draft of a test case, for a person to check, change and keep.
+
+    ``expected_response`` is empty when whoever wrote it can't know the right answer.
+    """
+
+    name: str
+    prompt: str
+    evaluator_ids: tuple[str, ...]
+    expected_response: str = ""
+    expected_tools: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class EvaluationRequest:
     """One run of a test case.
 
@@ -114,8 +128,11 @@ class EvaluationBackend(Protocol):
     """What a backend with the capability ``evaluations`` offers beside ``AgentBackend``.
 
     It may also define ``tools(ref) -> Sequence[str]``, the names a test case
-    can expect the agent to use, and ``before_run(ref) -> str``, a sentence
-    that a person has to agree to before a run starts.
+    can expect the agent to use, ``before_run(ref) -> str``, a sentence that a
+    person has to agree to before a run starts, and ``suggest_test_cases(ref,
+    wish, existing) -> Sequence[SuggestedTestCase]``, drafts for what a person
+    wishes to test (empty for no wish) that don't repeat the ``existing``
+    questions. That one may take minutes.
     """
 
     def evaluators(self, ref: BackendRef) -> Sequence[Evaluator]:

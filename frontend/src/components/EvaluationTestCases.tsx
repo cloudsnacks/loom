@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Copy, ExternalLink, Loader2, Pencil, Play, Plus, Search, Square, X } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Copy, ExternalLink, Loader2, Pencil, Play, Plus, Search, Sparkles, Square, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -10,6 +10,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { StatusPill } from "@/components/StatusPill";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { ExpectedTools } from "@/components/ExpectedTools";
+import { SuggestTestCases } from "@/components/SuggestTestCases";
 import { useTimezone } from "@/contexts/TimezoneContext";
 import { formatRelativeDateTime } from "@/lib/format";
 import { evaluatorShortName, scoreVariant, formatScore, decidingScore, disagrees, classifyResult, hasPartialErrors, cloudWatchLogGroupUrl, agentLogGroupName, runPhaseLabel, RUNNING_STATUSES, type ResultStatus } from "@/lib/evaluations";
@@ -298,50 +300,6 @@ function RecentSessionPicker({ sessions, onSelect, onClose }: {
           {p.text}
         </button>
       ))}
-    </div>
-  );
-}
-
-/** The tools the agent should use: chosen from its own where the backend names them, else typed. */
-function ExpectedTools({ tools, value, onChange }: { tools: string[]; value: string[]; onChange: (tools: string[]) => void }) {
-  const [text, setText] = useState(value.join(", "));
-  const offered = Array.from(new Set([...tools, ...value]));
-  return (
-    <div className="flex flex-col gap-1">
-      <div className="flex items-center gap-1.5">
-        <label className="text-xs text-muted-foreground">Expected tools</label>
-        <span className="rounded border px-1 py-0 text-[9px] uppercase tracking-wide text-muted-foreground">Optional</span>
-      </div>
-      {tools.length > 0 ? (
-        <div className="flex flex-wrap gap-1.5">
-          {offered.map((tool) => {
-            const on = value.includes(tool);
-            return (
-              <button
-                key={tool}
-                type="button"
-                aria-pressed={on}
-                onClick={() => onChange(on ? value.filter((t) => t !== tool) : [...value, tool])}
-                className={`rounded-full px-2 py-0.5 font-mono text-[11px] ${on ? "bg-primary text-primary-foreground" : "border hover:bg-accent"}`}
-              >
-                {on ? "✓ " : ""}{tool}
-              </button>
-            );
-          })}
-        </div>
-      ) : (
-        <Input
-          aria-label="Expected tools"
-          placeholder="search, read_file"
-          value={text}
-          onChange={(e) => {
-            setText(e.target.value);
-            onChange(Array.from(new Set(e.target.value.split(",").map((t) => t.trim()).filter(Boolean))));
-          }}
-          className="font-mono text-sm"
-        />
-      )}
-      <span className="text-[11px] text-muted-foreground">Which tools the agent should use for this. With none, it isn't checked.</span>
     </div>
   );
 }
@@ -1211,6 +1169,8 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<EvaluationTestCase | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [suggestWriting, setSuggestWriting] = useState(false);
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [runStates, setRunStates] = useState<Record<number, RunState>>({});
 
@@ -1586,7 +1546,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
             <CardTitle className="text-sm font-medium">Test cases</CardTitle>
             <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">{testCases.length}</span>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <JsonMenu
               onImport={() => setImportOpen(true)}
               onExport={() => {
@@ -1598,6 +1558,11 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
               {runningAll ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
               Run all
             </Button>
+            {setup?.suggests && (
+              <Button size="sm" variant="outline" disabled={suggestOpen} onClick={() => setSuggestOpen(true)} className="gap-1.5">
+                <Sparkles className="h-3 w-3" /> Suggest test cases
+              </Button>
+            )}
             <Button size="sm" onClick={() => setForm(EMPTY_FORM)} className="gap-1.5">
               <Plus className="h-3.5 w-3.5" /> New test case
             </Button>
@@ -1622,10 +1587,22 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
           />
         )}
 
+        {suggestOpen && setup?.suggests && (
+          <SuggestTestCases
+            agentId={agentId}
+            tools={setup.tools}
+            beforeRun={setup.before_run}
+            writing={suggestWriting}
+            onWriting={setSuggestWriting}
+            onKept={() => load(true)}
+            onClose={() => setSuggestOpen(false)}
+          />
+        )}
+
         {error && <p className="text-sm text-destructive">{error}</p>}
         {loading && <Skeleton className="h-24" />}
 
-        {!loading && testCases.length === 0 && (onAgentCore || !error) && (
+        {!loading && testCases.length === 0 && !suggestOpen && (onAgentCore || !error) && (
           <div className="flex flex-col gap-3 py-6 text-center">
             <p className="text-sm text-muted-foreground">No test cases yet.</p>
             <ol className="mx-auto flex max-w-sm flex-col gap-1.5 text-left text-xs text-muted-foreground">
@@ -1633,6 +1610,12 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
               <li>{elsewhere ? "2. Say what the right answer is, and pick what to check." : "2. Pick evaluators, or start from a preset."}</li>
               <li>3. Run it now, or re-run all tests after each deploy.</li>
             </ol>
+            {setup?.suggests && (
+              <p className="text-xs text-muted-foreground">
+                Or let a model write a first draft:{" "}
+                <button type="button" className="text-primary hover:underline" onClick={() => setSuggestOpen(true)}>Suggest test cases</button>
+              </p>
+            )}
           </div>
         )}
 
