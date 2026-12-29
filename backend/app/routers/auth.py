@@ -102,6 +102,9 @@ def get_auth_config() -> dict:
         "provider_type": "cognito",
         "user_pool_id": user_pool_id,
         "region": region,
+        # Modified by cloudsnacks (FORK_PATCHES.md): the app client the frontend signs in with, so one
+        # build serves any user pool. Empty: the frontend uses what its build names.
+        "client_id": os.getenv("LOOM_COGNITO_USER_CLIENT_ID", ""),
     }
 
 

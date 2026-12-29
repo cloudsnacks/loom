@@ -33,14 +33,16 @@ class TestAuthConfigEndpoint(unittest.TestCase):
     @patch.dict("os.environ", {
         "LOOM_COGNITO_USER_POOL_ID": "us-east-1_TestPool",
         "LOOM_COGNITO_REGION": "us-west-2",
+        "LOOM_COGNITO_USER_CLIENT_ID": "user-client",
     })
     def test_get_auth_config_returns_expected_fields(self) -> None:
-        """Test that auth config returns pool ID and region."""
+        """Test that auth config returns pool ID, region and the user client ID."""
         response = self.client.get("/api/auth/config")
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data["user_pool_id"], "us-east-1_TestPool")
         self.assertEqual(data["region"], "us-west-2")
+        self.assertEqual(data["client_id"], "user-client")
 
     @patch.dict("os.environ", {}, clear=True)
     def test_get_auth_config_returns_defaults_when_env_not_set(self) -> None:
@@ -50,6 +52,7 @@ class TestAuthConfigEndpoint(unittest.TestCase):
         data = response.json()
         self.assertEqual(data["user_pool_id"], "")
         self.assertEqual(data["region"], "us-east-1")
+        self.assertEqual(data["client_id"], "")
 
 
 class TestDeriveScopes(unittest.TestCase):

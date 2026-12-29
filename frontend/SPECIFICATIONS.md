@@ -693,8 +693,8 @@ Cognito client secrets are password-masked in forms. Secrets are sent to the bac
 - `logout()` clears local state only (tokens, user, session storage). `logoutIdP()` calls `logout()` then redirects to the external IdP's logout endpoint (Okta or Entra ID) so the browser session is also cleared. Regular logout uses `logout()`; "Sign in as a different user" on the login page uses `logoutIdP()`.
 - Tokens (id, access, refresh) are stored in React state only — never in localStorage or cookies.
 - On logout, all `loom:invokePrompt:*` keys are cleared from `sessionStorage` so per-agent prompt drafts do not persist across user sessions.
-- The `AuthProvider` wraps the app at the top level (outside `TimezoneProvider`). If Cognito is not configured (empty pool ID from backend or missing `VITE_COGNITO_USER_CLIENT_ID`), authentication is bypassed and all scopes are granted.
-- The user client ID is configured via the `VITE_COGNITO_USER_CLIENT_ID` Vite environment variable (in `frontend/.env`), not fetched from the backend. The backend only provides the pool ID and region via `GET /api/auth/config`.
+- The `AuthProvider` wraps the app at the top level (outside `TimezoneProvider`). If Cognito is not configured (empty pool ID from the backend, or a client ID from neither the backend nor the build), authentication is bypassed and all scopes are granted.
+- The backend provides the pool ID, the region and the user client ID (`LOOM_COGNITO_USER_CLIENT_ID`) via `GET /api/auth/config`. Where it names no client ID, the `VITE_COGNITO_USER_CLIENT_ID` of the build (in `frontend/.env`) is used.
 - `LoginPage` renders when the user is not authenticated. It handles the `NEW_PASSWORD_REQUIRED` challenge for admin-created Cognito users.
 - Access tokens are automatically refreshed 60 seconds before expiry using the refresh token.
 - The user indicator (username + logout button) is shown in the sidebar footer, above the theme selector.

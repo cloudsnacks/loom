@@ -202,6 +202,11 @@ function isExternalOIDC(cfg: AuthConfig | null): boolean {
   return !!cfg?.provider_type && cfg.provider_type !== "cognito";
 }
 
+// Modified by cloudsnacks (FORK_PATCHES.md): the backend names the Cognito app client; a build may.
+function cognitoClientId(cfg: AuthConfig | null): string {
+  return cfg?.client_id || import.meta.env.VITE_COGNITO_USER_CLIENT_ID || "";
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [tokens, setTokens] = useState<AuthTokens | null>(() => {
     try {
@@ -396,7 +401,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (isExternalOIDC(cfg) && signInByItself(cfg, tokensRef.current !== null)) return;
 
         // If no Cognito pool and no external IdP, skip auth
-        if (!isExternalOIDC(cfg) && (!cfg.user_pool_id || !import.meta.env.VITE_COGNITO_USER_CLIENT_ID)) {
+        if (!isExternalOIDC(cfg) && (!cfg.user_pool_id || !cognitoClientId(cfg))) {
           setIsLoading(false);
         }
       })
@@ -416,7 +421,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!params.get("code") || window.location.pathname === "/oauth/link-callback") {
           setIsLoading(false);
         }
-      } else if (config.user_pool_id && import.meta.env.VITE_COGNITO_USER_CLIENT_ID) {
+      } else if (config.user_pool_id && cognitoClientId(config)) {
         setIsLoading(false);
       }
     }
@@ -473,7 +478,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           try {
             const result = await refreshTokens(
               refreshToken,
-              import.meta.env.VITE_COGNITO_USER_CLIENT_ID,
+              cognitoClientId(config),
               config.region,
             );
             if (result.AuthenticationResult) {
@@ -530,7 +535,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try {
         const result = await refreshTokens(
           currentTokens.refreshToken,
-          import.meta.env.VITE_COGNITO_USER_CLIENT_ID,
+          cognitoClientId(currentConfig),
           currentConfig.region,
         );
         if (result.AuthenticationResult) {
@@ -606,7 +611,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const result = await initiateAuth(
         username,
         password,
-        import.meta.env.VITE_COGNITO_USER_CLIENT_ID,
+        cognitoClientId(config),
         config.region,
       );
       processAuthResult(result);
@@ -627,7 +632,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         session,
         username,
         newPassword,
-        import.meta.env.VITE_COGNITO_USER_CLIENT_ID,
+        cognitoClientId(config),
         config.region,
       );
       processAuthResult(result);
@@ -720,7 +725,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const isCognitoConfigured = Boolean(
-    config?.user_pool_id && import.meta.env.VITE_COGNITO_USER_CLIENT_ID,
+    config?.user_pool_id && cognitoClientId(config),
   );
   const isExternalConfigured = isExternalOIDC(config);
   const isConfigured = isCognitoConfigured || isExternalConfigured;
