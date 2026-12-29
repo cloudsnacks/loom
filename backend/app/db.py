@@ -216,6 +216,9 @@ def _migrate_add_columns(eng) -> None:
         # Modified by cloudsnacks (FORK_PATCHES.md): evaluations on other backends.
         ("evaluation_test_cases", "expected_tools", "TEXT"),
         ("evaluation_runs", "started_by", "VARCHAR"),
+        ("evaluation_runs", "person_verdict", "VARCHAR"),
+        ("evaluation_runs", "person_verdict_by", "VARCHAR"),
+        ("evaluation_runs", "person_verdict_at", "DATETIME"),
     ]
 
     is_postgres = eng.dialect.name == "postgresql"

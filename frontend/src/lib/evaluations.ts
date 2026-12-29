@@ -92,6 +92,11 @@ export function classifyResult(hasRun: boolean, run: RunLike | undefined, passTh
   return overall >= passThreshold ? "pass" : "fail";
 }
 
+/** Modified by cloudsnacks (FORK_PATCHES.md): whether a person sees a run's answer the other way than its scores do. */
+export function disagrees(result: ResultStatus, verdict: "good" | "bad" | undefined): boolean {
+  return (result === "pass" && verdict === "bad") || (result === "fail" && verdict === "good");
+}
+
 /** True when a run has at least one real score but also at least one
  * evaluator error — some evaluators scored, others silently failed. Worth
  * a visible warning even though the run isn't a hard ERROR. */

@@ -1619,7 +1619,17 @@ export interface TestCaseScoreDetail {
   level: string | null;
 }
 
+/** Modified by cloudsnacks (FORK_PATCHES.md): what a person thinks of a run's answer, beside the scores. */
+export interface PersonVerdict {
+  verdict: "good" | "bad";
+  by: string | null;
+  at: string | null;
+}
+
 export interface TestCaseRunDetailResponse {
+  /** Whether the agent's answer was kept, so a person can judge it. */
+  answered: boolean;
+  person_verdict: PersonVerdict | null;
   status: string | null;
   scores: TestCaseScoreDetail[];
   errors: string[];

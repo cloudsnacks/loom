@@ -239,6 +239,40 @@ class TestBackendEvaluations(unittest.TestCase):
         self.assertEqual(self.client.delete(f"{self.url}/test-cases/{case['id']}").status_code, 204)
         self.assertEqual((self.backend.stopped, seam.report_run(run_id, "EVALUATING")), ([run_id], False))
 
+    def test_a_persons_verdict_stands_beside_the_scores(self) -> None:
+        case = self._case()
+        self._answered(run_id := self._run(case))
+        url = f"{self.url}/test-cases/{case['id']}/runs/{run_id}/verdict"
+        self.assertEqual(self.client.put(url, json={"verdict": "bad"}).status_code, 409)
+        seam.report_run(run_id, "COMPLETED", [GOOD])
+        before = self._last(case)
+        ended = self.db.get(EvaluationRun, run_id).updated_at
+        self.assertEqual((before["answered"], before["person_verdict"]), (True, None))
+        after = self.client.put(url, json={"verdict": "bad"}).json()
+        self.assertEqual((after["person_verdict"]["verdict"], after["person_verdict"]["by"]), ("bad", "ada"))
+        self.assertEqual({**after, "person_verdict": None}, before)
+        self.assertEqual(self._last(case), after)
+        self.assertEqual(self.client.get(f"{self.url}/test-cases/{case['id']}/runs").json()[0]["person_verdict"], after["person_verdict"])
+        self.assertEqual(self.db.get(EvaluationRun, run_id).updated_at, ended)
+        self.user = UserInfo(sub="3", username="bob", groups=GROUPS, scopes=ADA.scopes)
+        self.assertEqual(self.client.put(url, json={"verdict": "good"}).json()["person_verdict"]["by"], "bob")
+        for wrong in ({"verdict": "maybe"}, {}):
+            self.assertEqual(self.client.put(url, json=wrong).status_code, 422)
+        self.user = STRANGER
+        self.assertEqual(self.client.put(url, json={"verdict": "bad"}).status_code, 403)
+        self.user = UserInfo(sub="4", username="reader", groups=GROUPS, scopes={"agent:read"})
+        self.assertEqual(self.client.put(url, json={"verdict": "bad"}).status_code, 403)
+        self.user = ADA
+        self.assertEqual(self.client.put(url, json={"verdict": None}).json(), before)
+
+    def test_a_person_can_judge_what_the_judge_could_not_but_not_nothing(self) -> None:
+        for name, answer, status in (("answered", "Paris", 200), ("silent", None, 409)):
+            case = self._case(name=name)
+            self._answered(run_id := self._run(case), answer)
+            seam.report_run(run_id, "ERROR", errors=["Not judged."])
+            put = self.client.put(f"{self.url}/test-cases/{case['id']}/runs/{run_id}/verdict", json={"verdict": "good"})
+            self.assertEqual(put.status_code, status, put.text)
+
     def test_a_backend_without_evaluations_has_none(self) -> None:
         case = self._case()
         self.backend.can.discard(Capability.EVALUATIONS)
