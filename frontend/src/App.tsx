@@ -43,19 +43,6 @@ import { AdminDashboardPage } from "./pages/AdminDashboardPage";
 import { ChatPage } from "./pages/ChatPage";
 import { OAuthLinkCallbackPage } from "./pages/OAuthLinkCallbackPage";
 import { recordPageView, sendBeaconPageView, trackAction } from "./api/audit";
-// Modified by cloudsnacks (FORK_PATCHES.md): the shell renders what extensions
-// register (navigation items, their pages, the page the app opens on, branding).
-// The sidebar can be collapsed, and opens over the page on a narrow screen.
-import { Sidebar } from "@/components/Sidebar";
-import {
-  getBranding,
-  getHomePage,
-  getNavItem,
-  getVisibleNavItems,
-  type ExtensionPageKey,
-  type NavSection,
-  type RegisteredNavItem,
-} from "@/extensions/registry";
 
 // Consolidated navigation (issue #20): MCP Servers and A2A Agents merged into
 // one "Integrations" persona with a tab per resource type; Tagging moved
@@ -203,10 +190,7 @@ function AppContent() {
   const { theme, toggleTheme } = useTheme();
 
   // Determine default persona based on user's scopes
-  const getDefaultPersona = useCallback((): Persona | ExtensionPageKey => {
-    // Modified by cloudsnacks (FORK_PATCHES.md): an extension can name the page the app opens on.
-    const home = getHomePage((s) => hasScope(s as Scope));
-    if (home) return home;
+  const getDefaultPersona = useCallback((): Persona => {
     if (hasScope("catalog:read")) return "catalog";
     if (hasScope("security:read") || hasScope("security:write")) return "security";
     if (hasScope("memory:read") || hasScope("memory:write")) return "memory";
@@ -217,7 +201,7 @@ function AppContent() {
     return "catalog"; // fallback
   }, [hasScope]);
 
-  const [activePersona, setActivePersona] = useState<Persona | ExtensionPageKey>(getDefaultPersona());
+  const [activePersona, setActivePersona] = useState<Persona>(getDefaultPersona());
   const [agentInitialTab, setAgentInitialTab] = useState<"details" | "invoke">("details");
   const [viewAsUser, setViewAsUser] = useState<string | null>(null);
   const [pendingMcpId, setPendingMcpId] = useState<number | null>(null);
@@ -545,36 +529,19 @@ function AppContent() {
     );
   }
 
-  const branding = getBranding();
-  const extensionItem = getNavItem(activePersona);
-  const ExtensionPage = extensionItem?.page;
-  const extensionNavItems = (section: NavSection, shown: (item: RegisteredNavItem) => boolean = () => true) =>
-    getVisibleNavItems((s) => effectiveHasScope(s as Scope), section)
-      .filter(shown)
-      .map((item) => (
-        <SidebarItem
-          key={item.key}
-          icon={item.icon}
-          label={item.label}
-          active={activePersona === item.key}
-          onClick={() => setActivePersona(item.key)}
-        />
-      ));
-
   return (
-    <div className="h-dvh bg-background flex flex-col md:flex-row overflow-hidden">
-      <Sidebar
-        logo={
+    <div className="h-screen bg-background flex overflow-hidden">
+      {/* Sidebar */}
+      <aside className="w-56 border-r bg-card flex flex-col shrink-0 h-screen overflow-y-auto">
+        <div className="p-4 border-b">
           <img
-            src={isLightTheme(theme) ? branding.logoLight : branding.logoDark}
-            alt={branding.name}
+            src={isLightTheme(theme) ? "/assets/loom_light_alt.png" : "/assets/loom_dark_alt.png"}
+            alt="Loom"
             className="h-15"
           />
-        }
-      >
+        </div>
         <nav className="flex-1 p-2 space-y-3">
           <SidebarSection label={t("nav.sections.home")}>
-            {extensionNavItems("home", (item) => !!item.home)}
             {effectiveHasScope("catalog:read") && (
               <SidebarItem
                 icon={BookOpen}
@@ -583,7 +550,6 @@ function AppContent() {
                 onClick={() => setActivePersona("catalog")}
               />
             )}
-            {extensionNavItems("home", (item) => !item.home)}
           </SidebarSection>
           <SidebarSection label={t("nav.sections.build")}>
             {(effectiveHasScope("agent:read") || effectiveHasScope("agent:write")) && (
@@ -591,8 +557,7 @@ function AppContent() {
                 icon={Bot}
                 label={t("nav.agents")}
                 active={activePersona === "builder"}
-                // Modified by cloudsnacks (FORK_PATCHES.md): from an agent's page, this goes back to the list.
-                onClick={() => { setActivePersona("builder"); breadcrumb[0]?.onClick?.(); }}
+                onClick={() => setActivePersona("builder")}
                 count={agents.length}
               />
             )}
@@ -623,7 +588,6 @@ function AppContent() {
                 count={skillsCount}
               />
             )}
-            {extensionNavItems("build")}
           </SidebarSection>
           <SidebarSection label={t("nav.sections.operate")}>
             {(effectiveHasScope("security:read") || effectiveHasScope("security:write")) && (
@@ -642,7 +606,6 @@ function AppContent() {
                 onClick={() => setActivePersona("admin")}
               />
             )}
-            {extensionNavItems("operate")}
           </SidebarSection>
           <SidebarSection label={t("nav.sections.system")}>
             {(effectiveHasScope("tagging:read") || effectiveHasScope("tagging:write")) && (
@@ -653,7 +616,6 @@ function AppContent() {
                 onClick={() => setActivePersona("settings")}
               />
             )}
-            {extensionNavItems("system")}
           </SidebarSection>
         </nav>
         <div className="p-2 border-t space-y-1">
@@ -718,7 +680,7 @@ function AppContent() {
             </button>
           </div>
         </div>
-      </Sidebar>
+      </aside>
 
       {/* Main content */}
       <div className="flex-1 flex flex-col overflow-y-auto">
@@ -746,8 +708,7 @@ function AppContent() {
           </header>
         )}
 
-        <main className={extensionItem?.fill ? "flex-1 min-h-0 w-full" : "max-w-7xl px-8 py-6 flex-1 w-full"}>
-          {ExtensionPage && <ExtensionPage />}
+        <main className="max-w-7xl px-8 py-6 flex-1 w-full">
           {activePersona === "catalog" && (
             <CatalogPage
               agents={agents}

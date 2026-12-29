@@ -8,9 +8,6 @@
     "dark": "Dark"
   },
   "nav": {
-    "sidebar": "Sidebar",
-    "openSidebar": "Open sidebar",
-    "closeSidebar": "Close sidebar",
     "sections": {
       "home": "Home",
       "build": "Build",
