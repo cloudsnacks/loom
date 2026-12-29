@@ -20,6 +20,7 @@ from app.backends import (
     Capability,
     DeploymentState,
     InvokeRequest,
+    OptionChoice,
     OptionField,
     UnknownBackendError,
     backend_for,
@@ -61,7 +62,10 @@ class FakeBackend:
         raise NotImplementedError
 
     def option_fields(self):
-        return (OptionField(name="image", label="Image", required=True, managed=False),)
+        return (
+            OptionField(name="image", label="Image", required=True, managed=False),
+            OptionField(name="size", label="Size", kind="choice", choices=(OptionChoice("s", "Small", "Cheap"),), default="s"),
+        )
 
     def models(self):
         if self.models_fail:
@@ -354,6 +358,10 @@ class TestBackendsRouter(unittest.TestCase):
         self.assertEqual(body["fake"]["capabilities"], ["invoke"])
         self.assertEqual(body["fake"]["option_fields"], [{
             "name": "image", "label": "Image", "kind": "text", "help": "", "required": True, "managed": False,
+            "choices": [], "default": "",
+        }, {
+            "name": "size", "label": "Size", "kind": "choice", "help": "", "required": False, "managed": None,
+            "choices": [{"value": "s", "label": "Small", "help": "Cheap"}], "default": "s",
         }])
         # A backend that defines no option fields has none.
         self.assertEqual(body["agentcore"]["option_fields"], [])

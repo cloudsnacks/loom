@@ -5,16 +5,29 @@
  */
 
 /** An option the backend asks the create form to show as a field. */
+export interface OptionChoice {
+  value: string;
+  label: string;
+  /** One line that says what it means. */
+  help: string;
+}
+
 export interface OptionField {
   name: string;
   label: string;
-  /** "list" is one entry per line. */
-  kind: "text" | "list";
+  /** "list" is one entry per line; "choice" is one of the choices, "choices" several, "switch" on or off. */
+  kind: "text" | "list" | "choice" | "choices" | "switch";
   help: string;
   required: boolean;
   /** Only for managed agents (true) or agents with their own code (false); null for both. */
   managed: boolean | null;
+  choices?: OptionChoice[];
+  /** What a "choice" starts with. */
+  default?: string;
 }
+
+/** What was entered: text, the values of "choices", or whether a "switch" is on. */
+export type FieldValue = string | string[] | boolean;
 
 export interface BackendInfo {
   kind: string;
@@ -46,12 +59,32 @@ export interface BackendAgentForm {
   optionsJson: string;
   /** The backend's option fields and what was typed into them, by field name. */
   fields?: OptionField[];
-  fieldValues?: Record<string, string>;
+  fieldValues?: Record<string, FieldValue>;
 }
 
 /** The option fields that apply to the kind of agent being created. */
 export function optionFieldsFor(backend: BackendInfo, managed: boolean): OptionField[] {
   return (backend.option_fields ?? []).filter((f) => f.managed === null || f.managed === managed);
+}
+
+/** What goes into the request for a field, or undefined when nothing was entered. */
+export function optionValue(field: OptionField, entered: FieldValue | undefined): unknown {
+  switch (field.kind) {
+    case "switch":
+      return entered === true ? true : undefined;
+    case "choices": {
+      const ticked = (field.choices ?? []).map((c) => c.value).filter((v) => Array.isArray(entered) && entered.includes(v));
+      return ticked.length > 0 ? ticked : undefined;
+    }
+    case "choice":
+      return (typeof entered === "string" ? entered : field.default) || undefined;
+    case "list": {
+      const lines = String(entered ?? "").split("\n").map((line) => line.trim()).filter(Boolean);
+      return lines.length > 0 ? lines : undefined;
+    }
+    default:
+      return String(entered ?? "").trim() || undefined;
+  }
 }
 
 export interface BackendAgentRequest {
@@ -128,16 +161,14 @@ export function buildBackendAgentRequest(form: BackendAgentForm): BuildResult {
   // Fields first, so what is written as JSON under Advanced wins.
   const fromFields: Record<string, unknown> = {};
   for (const field of form.fields ?? []) {
-    const raw = (form.fieldValues?.[field.name] ?? "").trim();
-    if (!raw) {
-      if (field.required && !(options && field.name in options)) {
+    const value = optionValue(field, form.fieldValues?.[field.name]);
+    if (value === undefined) {
+      if (field.required && field.kind !== "switch" && !(options && field.name in options)) {
         return { ok: false, error: `${field.label} is needed.` };
       }
       continue;
     }
-    fromFields[field.name] = field.kind === "list"
-      ? raw.split("\n").map((line) => line.trim()).filter(Boolean)
-      : raw;
+    fromFields[field.name] = value;
   }
   if (Object.keys(fromFields).length > 0) options = { ...fromFields, ...options };
 

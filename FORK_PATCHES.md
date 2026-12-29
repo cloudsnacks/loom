@@ -82,7 +82,7 @@ GitHub stops a schedule after 60 days without activity in the repository. The wo
 
 | File | What it is |
 |---|---|
-| `backend/app/backends/` | The backend interface (`AgentBackend`, `Capabilities`, `BackendRef`, `AgentSpec`, `Deployment`, `InvokeRequest`, `Pause` with `ResumeRequest` for a turn that waits for a person, and `OptionField` for options the create form should ask for), the registry with `loom.backends` entry point plugins and `LOOM_DEFAULT_BACKEND` (the backend a new agent is offered first; an agent or request that names no backend is still AgentCore), and the AgentCore backend over the existing services |
+| `backend/app/backends/` | The backend interface (`AgentBackend`, `Capabilities`, `BackendRef`, `AgentSpec`, `Deployment`, `InvokeRequest`, `Pause` with `ResumeRequest` for a turn that waits for a person, and `OptionField` with `OptionChoice` for options the create form should ask for, as text or as something to choose, tick or switch on; `options.py` checks what was chosen before the backend is called), the registry with `loom.backends` entry point plugins and `LOOM_DEFAULT_BACKEND` (the backend a new agent is offered first; an agent or request that names no backend is still AgentCore), and the AgentCore backend over the existing services |
 | `backend/app/routers/backends.py` | Lists backends and an agent's backend with their capabilities, option fields and the models a backend offers (`models()`) |
 | `backend/tests/test_backends.py` | Tests for all of the above |
 | `backend/app/backends/usage.py`, `frontend/src/hooks/useUsageInUse.ts` | Which agents report usage, which are priced at AgentCore's rates, and whether the usage pages are shown |
@@ -93,7 +93,7 @@ GitHub stops a schedule after 60 days without activity in the repository. The wo
 | `frontend/src/lib/oidcAutoSignIn.ts` | The rules of the automatic sign-in: when a tab tries by itself (no session, no callback in the URL, not twice, not after a sign-out) and where the round trip comes back to, which is only ever a path on this site, checked when recorded and when read |
 | `frontend/tests/oidcAutoSignIn.test.ts` | Tests for `lib/oidcAutoSignIn.ts` |
 | `frontend/src/lib/backends.ts`, `frontend/src/api/backends.ts` | Backends and their capabilities, which one "Add Agent" leads with, and the create request for an agent on a backend other than AgentCore |
-| `frontend/src/components/BackendAgentForm.tsx` | The form that creates an agent on a backend other than AgentCore, with a field for each option the backend asks for and a choice of the models it lists |
+| `frontend/src/components/BackendAgentForm.tsx` | The form that creates an agent on a backend other than AgentCore, with a field for each option the backend asks for (text, a choice of one or several with a line on each, or a switch) and a choice of the models it lists |
 | `frontend/tests/backends.test.ts` | Tests for `lib/backends.ts` |
 | `backend/app/backends/agents.py` | Create, status, delete and invoke for an agent on a backend other than AgentCore, through `AgentBackend` only. A `pause` chunk is put to the person through Loom's approval and elicitation events, and the turn continues with `AgentBackend.resume`. With a registry configured, an agent that becomes ready gets a draft record there, as an AgentCore agent does when it deploys, and loses it when deleted |
 | `backend/tests/test_backend_agents.py` | Tests for the above, against a recording backend |

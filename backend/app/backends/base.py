@@ -147,14 +147,34 @@ class InvokeRequest:
 
 
 @dataclass(frozen=True)
+class OptionChoice:
+    """One of the values an ``OptionField`` offers, with a line that says what it means."""
+
+    value: str
+    label: str
+    help: str = ""
+
+
+@dataclass(frozen=True)
 class OptionField:
     """An entry of ``AgentSpec.options`` that the create form should ask for.
 
     A backend may define ``option_fields() -> Sequence[OptionField]``. The form
     renders one input per field and sends what was entered as backend options,
-    so a person does not write them as JSON. ``kind`` is ``text`` or ``list``
-    (one entry per line). ``managed`` limits a field to managed agents
-    (``True``) or to agents with their own code (``False``).
+    so a person does not write them as JSON. ``managed`` limits a field to managed
+    agents (``True``) or to agents with their own code (``False``). ``kind`` is
+    one of:
+
+    - ``text``: a string.
+    - ``list``: a list of strings, one entry per line.
+    - ``choice``: the value of one of ``choices``. The form starts with
+      ``default``; without it and not ``required``, "None" can be chosen too.
+    - ``choices``: a list with the values of some of ``choices``.
+    - ``switch``: ``True`` when it is on.
+
+    An option that is left empty, or a switch that is off, is not sent. What is
+    sent for the last three is checked against the field before the backend is
+    called (``app/backends/options.py``).
 
     A backend may also define ``models() -> Sequence[str]``: the models an agent
     on it can use. The form then offers them instead of a free-text model.
@@ -166,6 +186,8 @@ class OptionField:
     help: str = ""
     required: bool = False
     managed: bool | None = None
+    choices: tuple[OptionChoice, ...] = ()
+    default: str = ""
 
 
 @dataclass(frozen=True)
