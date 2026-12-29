@@ -35,6 +35,8 @@ jobs:
   tests:
     needs: offer
     if: needs.offer.outputs.head
+    permissions:
+      contents: read
     uses: ./.github/workflows/tests.yml
     with:
       ref: ${{ needs.offer.outputs.head }}
