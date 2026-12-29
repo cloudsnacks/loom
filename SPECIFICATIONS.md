@@ -271,6 +271,7 @@ Agents support runtime model selection, allowing users to choose from a set of a
 - Credential-based invocation: select a credential from an authorizer config to generate an OAuth token at invoke time.
 - Token indicator on invoke responses (`has_token`, `token_source` in SSE session_start).
 - Configurable session defaults via `LOOM_SESSION_IDLE_TIMEOUT_SECONDS` and `LOOM_SESSION_MAX_LIFETIME_SECONDS` environment variables, exposed via `/api/agents/defaults`.
+- Per-run limits (issue #97): owner ceilings for iterations, timeout and output tokens on every agent, which a caller can only lower per invocation, plus `allowed_tools` for managed agents. Defaults come from `LOOM_DEFAULT_MAX_ITERATIONS`, `LOOM_DEFAULT_TIMEOUT_SECONDS` and `LOOM_DEFAULT_MAX_OUTPUT_TOKENS`. See `backend/SPECIFICATIONS.md`.
 
 ### Phase 4 — AgentCore Memory Resources *(Complete)*
 - Backend API for creating, managing, and deleting AgentCore Memory resources.
@@ -656,14 +657,16 @@ Agents support runtime model selection, allowing users to choose from a set of a
 
 ### Phase 29 — Code Interpreter for Custom Agents
 - **Config:** `CodeInterpreterConfig` dataclass added to `agents/strands_agent/src/config.py` under `IntegrationsConfig` — fields: `enabled` (bool), `region` (string), `identifier` (string, optional custom interpreter ID).
-- **Agent wiring:** `build_agent()` in `agents/strands_agent/src/agent.py` instantiates `AgentCoreCodeInterpreter` from `strands-agents-tools` when `config.integrations.code_interpreter.enabled` is `True`. The `.code_interpreter` tool is appended to the agent's tool list.
-- **SDK dependency:** Uses `strands-agents-tools` (already in `requirements.txt`) which provides `AgentCoreCodeInterpreter` — a Strands `@tool`-decorated class backed by `bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter`.
+- **Agent wiring:** `build_agent()` in `agents/strands_agent/src/agent.py` calls `build_code_interpreter_tools()` when `config.integrations.code_interpreter.enabled` is `True` and appends its tools to the agent's tool list.
+- **SDK dependency:** `agents/strands_agent/src/integrations/code_interpreter.py` provides six Strands `@tool` functions (`code_interpreter_execute_code`, `_execute_command`, `_write_files`, `_read_files`, `_list_files`, `_remove_files`) backed by `bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter`, matching the ADK agent's tools. Until issue #137 this used `AgentCoreCodeInterpreter` from `strands-agents-tools`, which 0.9.0 removed; Loom no longer depends on that package.
 - **Sandbox isolation:** Code executes in an AWS-managed sandbox with no access to the host filesystem or network.
 - **Configuration parsing:** `_parse_integrations()` reads `code_interpreter` from the JSON config and populates `CodeInterpreterConfig`.
 - **Custom CI resource:** When a Code Interpreter execution role is configured, the backend creates a custom `bedrock-agentcore-control` Code Interpreter resource in parallel with the runtime artifact build. The resource ID is stored in `agents.code_interpreter_id` and its identifier is injected into `AGENT_CONFIG_JSON` before deployment.
 - **IAM roles — two-role pattern:** Two distinct IAM roles are used. The agent execution role (deployed via `shared/iac/role.yaml`) requires `bedrock-agentcore` actions covering `code-interpreter/*` (system) and `code-interpreter-custom/*` (customer-owned) resource ARNs. A separate CI execution role (deployed via `shared/iac/code_interpreter_role.yaml`, named `loom-ci-role-{sanitized-name}`) is the sandbox identity used by the custom interpreter.
 - **Deployment form:** Registration form exposes Code Interpreter as a peer integration section alongside Memory, MCP, and A2A. Fields: enable toggle, network mode (SANDBOX/PUBLIC), region dropdown, and CI execution role selector (filtered to `role_type="code_interpreter"` managed roles).
 - **JSON manifest:** CI config exported/imported under nested `code_interpreter` key: `{"enabled": true, "region": "us-east-1", "network_mode": "SANDBOX", "role": "loom-ci-role-demo"}`.
+- **JSON manifest (browser, issue #97):** the browser setting is exported and imported under a nested `browser` key: `{"enabled": true, "network_mode": "PUBLIC"}` (`network_mode` is `PUBLIC` or `VPC`; a bare boolean also imports). The browser resource itself isn't in the manifest; deploying the manifest creates a new one.
+- **JSON manifest (caller-defined tools, issue #97):** managed agents export `"caller_tools_enabled": true` when callers may add their own inline functions; import reads it. Omitted means off.
 - **CI observability:** `enable_code_interpreter_observability()` wires USAGE_LOGS and APPLICATION_LOGS vended log delivery for the custom CI resource, mirroring the runtime observability pattern. Account ID is extracted from the CI ARN to ensure the log group ARN is always valid.
 - **X-Ray tracing:** Runtime deployments now include `OTEL_TRACES_EXPORTER=awsxray` and `OTEL_PROPAGATORS=xray` environment variables, activating the ADOT auto-instrumentation pipeline already present in the agent package.
 - **Lifecycle:** Deleting an agent also deletes its associated CI resource. If active sessions are present, sessions are terminated first via `StopCodeInterpreterSession` before retrying the delete.

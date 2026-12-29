@@ -15,6 +15,7 @@ evaluates this agent before reading its results log group, so a caller can
 never point it at an arbitrary log group.
 """
 
+import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -45,7 +46,11 @@ from app.services import evaluations as evals
 from app.backends import AgentBackend, BackendRef, InvokeRequest, backend_for
 from app.services.cognito import get_cognito_token
 from app.services.otel import fetch_otel_events, parse_otel_trace_detail
+from app.services.redaction import caller_error_detail, public_aws_error
 from app.services.secrets import get_secret
+from app.services.token_usage import UsageCollector, UsageResult, apply_usage, find_model_pricing, price_usage
+from app.services.usage_limits import check_agent_usage_limits
+from app.services.model_catalog import get_model_family
 
 logger = logging.getLogger(__name__)
 
@@ -255,12 +260,12 @@ def _agent_target(agent: Agent) -> evals.AgentTarget:
 
 def _aws_error(exc: Exception) -> HTTPException:
     if isinstance(exc, ClientError):
-        code = exc.response.get("Error", {}).get("Code", "ClientError")
-        message = exc.response.get("Error", {}).get("Message", "")
+        code, message = public_aws_error(exc)
+        message = message or ""
         detail = f"AgentCore Evaluations request failed ({code}): {message}"
+        logger.warning(detail)
     else:
-        detail = f"AgentCore Evaluations request failed: {exc}"
-    logger.warning(detail)
+        detail = caller_error_detail(exc, "AgentCore Evaluations request failed", logger)
     return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
 
 
@@ -585,28 +590,42 @@ def _evaluator_set(tc: EvaluationTestCase) -> tuple[str, ...]:
     return tuple(sorted(set(tc.get_evaluator_ids())))
 
 
+class _Invoked(NamedTuple):
+    """A test-case invocation's response text, error, and reported token usage."""
+    text: str | None
+    error: str | None
+    usage: UsageCollector | None = None
+
+
 def _invoke_text(backend: AgentBackend, ref: BackendRef, session_id: str, prompt: str, model_id: str | None,
-                 access_token: str | None, allowed_model_ids: list[str]) -> tuple[str | None, str | None]:
-    """Invoke the agent. Returns (response text, error).
+                 access_token: str | None, allowed_model_ids: list[str]) -> _Invoked:
+    """Invoke the agent. Returns its response text, error and token usage.
 
     Every test-case run invokes the agent through here, so the model override
     a test case was saved with is checked against the agent's allowed models
     at run time too: the allowed list may have narrowed since it was saved."""
     if (refused := _model_not_allowed(model_id, allowed_model_ids)):
-        return None, refused
+        return _Invoked(None, refused)
     try:
         chunks = list(backend.invoke(ref, InvokeRequest(
             session_id=session_id, prompt=prompt, access_token=access_token,
             options={"runtime_model_id": model_id},
         )))
     except Exception as exc:
-        return None, str(exc)
-    return "".join(c.get("content", "") for c in chunks if c.get("type") == "text") or None, None
+        return _Invoked(None, caller_error_detail(exc, "Failed to invoke agent", logger, include_prefix=False))
+    usage = UsageCollector()
+    for chunk in chunks:
+        content = chunk.get("content")
+        if chunk.get("type") == "structured" and isinstance(content, dict) and "usage" in content:
+            usage.record_agent_event(content["usage"])
+    text = "".join(c.get("content", "") for c in chunks if c.get("type") == "text") or None
+    return _Invoked(text, None, usage)
 
 
-def _record_invocation(db: Session, agent_id: int, session_id: str, prompt: str,
-                       response: str | None, username: str | None) -> None:
-    """Record a test-case invocation as a real session/invocation.
+def _start_invocation(db: Session, agent_id: int, session_id: str, prompt: str, username: str | None,
+                      model_id: str | None = None, groups: list[str] | None = None) -> str:
+    """Record a test-case invocation as a real session/invocation, before the
+    agent is called; returns the invocation id for ``_finish_invocation``.
 
     Test-case runs invoke the agent through the service layer directly rather
     than the main /invoke endpoint, so without this they're invisible to
@@ -614,16 +633,62 @@ def _record_invocation(db: Session, agent_id: int, session_id: str, prompt: str,
     session trace" from the evaluations tab: the session genuinely exists in
     AgentCore (and is what gets scored), but GET /sessions/{id} 404s because
     Loom never persisted it.
+
+    The row is written before the call, as on the HTTP invoke path, so a
+    throttling usage limit counts this run while it's running: concurrent
+    runs (Run all, or several single runs) would otherwise all see the same
+    count and all go through (issue #154).
     """
     db.add(InvocationSession(
         agent_id=agent_id, session_id=session_id, qualifier="DEFAULT",
-        status="complete", created_at=datetime.utcnow(), user_id=username,
+        status="pending", created_at=datetime.utcnow(), user_id=username,
+        groups=json.dumps(groups or []),
     ))
+    invocation_id = str(uuid4())
     db.add(Invocation(
-        session_id=session_id, invocation_id=str(uuid4()), status="complete",
-        prompt_text=prompt, response_text=response, created_at=datetime.utcnow(),
+        session_id=session_id, invocation_id=invocation_id, status="pending", model_id=model_id,
+        prompt_text=prompt, created_at=datetime.utcnow(),
+        model_family=get_model_family(model_id) if model_id else None,
     ))
     db.commit()
+    return invocation_id
+
+
+def _finish_invocation(db: Session, invocation_id: str, response: str | None,
+                       usage: UsageCollector | None = None, error: str | None = None) -> None:
+    """Complete the row ``_start_invocation`` wrote.
+
+    Token usage is recorded only when the agent reported it: an estimate
+    would cost a CountTokens call per run for a number that misses the
+    system prompt, tools and tool loop anyway.
+    """
+    invocation = db.query(Invocation).filter(Invocation.invocation_id == invocation_id).first()
+    if invocation is None:
+        return
+    status = "error" if error is not None else "complete"
+    invocation.status = status
+    invocation.response_text = response
+    if error is not None:
+        invocation.error_message = error
+    if usage is not None and usage.measured_legs:
+        total = usage.total()
+        apply_usage(invocation, UsageResult(
+            usage=total, usage_source=usage.source(),
+            estimated_cost=price_usage(total, find_model_pricing(invocation.model_id)),
+        ))
+    session = db.query(InvocationSession).filter(InvocationSession.session_id == invocation.session_id).first()
+    if session is not None:
+        session.status = status
+    db.commit()
+
+
+def _record_invocation(db: Session, agent_id: int, session_id: str, prompt: str,
+                       response: str | None, username: str | None,
+                       usage: UsageCollector | None = None, model_id: str | None = None,
+                       groups: list[str] | None = None) -> None:
+    """Record a finished test-case invocation in one step."""
+    invocation_id = _start_invocation(db, agent_id, session_id, prompt, username, model_id, groups)
+    _finish_invocation(db, invocation_id, response, usage)
 
 
 def _fail_run(db: Session, run: "EvaluationRun", message: str) -> None:
@@ -767,15 +832,32 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
         ]
         region, agent_name, allowed_models = agent.region, agent.name, agent.get_allowed_model_ids()
         backend, backend_ref = backend_for(agent)
+        default_model = agent.get_default_model_id()
         log_group = derive_log_group(agent.runtime_id, "DEFAULT")
         _warm_boto3_clients(region)
 
         with ThreadPoolExecutor(max_workers=_BATCH_WORKERS) as pool:
             rows = _existing_runs(db, work)
             work = [i for i in work if i.run_id in rows]
+            allowed_work = []
+            # Each run's invocation row is written as it's let through, so a
+            # throttle's rate counts it for the runs after it (issue #154).
+            invocation_ids: dict[int, str] = {}
             for item in work:
                 if item.prompt is not None:
+                    decision = check_agent_usage_limits(db, agent, user.username, user.groups or [], item.model_id)
+                    if decision.enforcement in ("block", "throttle"):
+                        _fail_run(db, rows[item.run_id], decision.block_message())
+                        continue
+                    invocation_ids[item.run_id] = _start_invocation(
+                        db, agent_id, item.session_id, item.prompt, user.username,
+                        item.model_id or default_model, groups=user.groups,
+                    )
                     rows[item.run_id].status = "INVOKING"
+                    allowed_work.append(item)
+                else:
+                    allowed_work.append(item)
+            work = allowed_work
             db.commit()
             invoked = {i.run_id: pool.submit(_invoke_text, backend, backend_ref, i.session_id, i.prompt, i.model_id,
                                              access_token, allowed_models)
@@ -784,13 +866,13 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
             live = []
             for item in work:
                 if item.prompt is not None:
-                    response, error = invoked[item.run_id].result()
+                    response, error, usage = invoked[item.run_id].result()
+                    _finish_invocation(db, invocation_ids[item.run_id], response, usage, error)
                     if item.run_id not in rows:
                         continue
                     if error is not None:
                         _fail_run(db, rows[item.run_id], f"Failed to invoke agent: {error}")
                         continue
-                    _record_invocation(db, agent_id, item.session_id, item.prompt, response, user.username)
                 if item.run_id in rows:
                     live.append(item)
 
@@ -916,17 +998,25 @@ def _execute_run(run_id: int, test_case_id: int, agent_id: int, session_id: str,
         if prompt is not None:
             if stopped():
                 return
+            decision = check_agent_usage_limits(db, agent, user.username, user.groups or [], model_id)
+            if decision.enforcement in ("block", "throttle"):
+                _fail_run(db, run, decision.block_message())
+                return
+
+            # Written before the call so a throttle counts this run (issue #154).
+            invocation_id = _start_invocation(db, agent.id, session_id, prompt, user.username,
+                                              model_id or agent.get_default_model_id(), groups=user.groups)
             run.status = "INVOKING"
             db.commit()
-            response, error = _invoke_text(*backend_for(agent), session_id, prompt, model_id, access_token,
-                                           agent.get_allowed_model_ids())
+            response, error, usage = _invoke_text(*backend_for(agent), session_id, prompt, model_id, access_token,
+                                                  agent.get_allowed_model_ids())
+            _finish_invocation(db, invocation_id, response, usage, error)
             if stopped():
                 return
             db.refresh(run)
             if error is not None:
                 _fail_run(db, run, f"Failed to invoke agent: {error}")
                 return
-            _record_invocation(db, agent.id, session_id, prompt, response, user.username)
 
         if stopped():
             return

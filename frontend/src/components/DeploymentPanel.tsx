@@ -14,7 +14,6 @@ import { groupModels } from "@/lib/models";
 
 interface DeploymentPanelProps {
   agent: AgentResponse;
-  onRedeploy: (id: number) => Promise<void>;
   onPatchAgent?: (id: number, updates: { model_id?: string; allowed_model_ids?: string[] }) => Promise<AgentResponse>;
 }
 
@@ -24,6 +23,7 @@ const DEPLOY_IN_PROGRESS = new Set([
   "creating_role",
   "building_artifact",
   "creating_ci_resource",
+  "creating_browser",
   "deploying",
   "ENDPOINT_CREATING",
 ]);

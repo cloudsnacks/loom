@@ -227,6 +227,16 @@ class TestAgentCoreBackend(unittest.TestCase):
         self.assertEqual(deployment.ref, ref)
         self.assertEqual(deployment.status.state, DeploymentState.UPDATING)
 
+    @patch("app.backends.agentcore.deployment_service.update_runtime")
+    def test_update_runtime_keeps_or_removes_a_description(self, update_runtime: MagicMock) -> None:
+        """update_runtime keeps what it isn't given and removes what is None."""
+        update_runtime.return_value = {"status": "UPDATING"}
+        ref = BackendRef("agentcore", {"runtime_id": "test-abc123", "region": "eu-west-1"})
+        self.backend.update(ref, AgentSpec())
+        self.assertNotIn("description", update_runtime.call_args.kwargs)
+        self.backend.update(ref, AgentSpec(description=""))
+        self.assertIsNone(update_runtime.call_args.kwargs["description"])
+
     @patch("app.backends.agentcore.harness_service.update_harness")
     def test_update_harness(self, update_harness: MagicMock) -> None:
         update_harness.return_value = {"status": "READY"}
@@ -279,8 +289,8 @@ class TestAgentCoreBackend(unittest.TestCase):
         resume_harness_stream.return_value = iter([])
         ref = BackendRef("agentcore", {"arn": HARNESS_ARN, "harness_id": "h-1", "region": "us-east-1"})
         options = {
-            "tool_use_id": "t1", "tool_name": "approve", "tool_input": {"a": 1},
-            "tool_result_content": "{}", "tool_result_status": "success", "tools": None,
+            "results": [{"tool_use_id": "t1", "tool_name": "approve", "tool_input": {"a": 1}, "content": "{}", "status": "success"}],
+            "tools": None, "allowed_tools": ["approve"], "max_iterations": 5,
         }
         list(self.backend.invoke(ref, InvokeRequest(session_id="s1", prompt="", actor_id="u1", options=options)))
         resume_harness_stream.assert_called_once_with(

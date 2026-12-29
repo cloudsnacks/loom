@@ -39,6 +39,8 @@ class Capability(str, Enum):
     CHECKPOINTS = "checkpoints"
     VPC = "vpc"
     REGISTRY = "registry"
+    # Reports the tokens of each turn, so usage limits and the usage pages mean something for its agents.
+    USAGE = "usage"
 
 
 @dataclass(frozen=True)
@@ -132,7 +134,7 @@ class InvokeRequest:
     moving a call site onto a backend changes nothing about what it sends.
     Resuming a paused turn is an invoke too: the decision travels in
     ``options`` (for AgentCore, ``interrupt_response``, ``elicitation_response``
-    or a harness tool result identified by ``tool_use_id``).
+    or the harness tool calls' answers in ``results``).
     """
 
     session_id: str

@@ -44,6 +44,7 @@ from app.models.config_entry import ConfigEntry
 from app.models.invocation import Invocation
 from app.models.session import InvocationSession
 from app.services.latency import compute_client_duration
+from app.services.token_usage import USAGE_SOURCE_AGENT
 
 logger = logging.getLogger(__name__)
 
@@ -346,6 +347,8 @@ async def invoke_events(
             elif kind == "metadata" and isinstance(content, dict):
                 input_tokens = content.get("input_tokens", 0)
                 output_tokens = content.get("output_tokens", 0)
+                if backend.capabilities().supports(Capability.USAGE):
+                    invocation.usage_source = USAGE_SOURCE_AGENT
             elif kind == "pause" and isinstance(content, Pause):
                 # The stream ends after a pause; the turn goes on in a new one.
                 resume = ResumeRequest(

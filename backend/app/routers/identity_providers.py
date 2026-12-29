@@ -11,6 +11,7 @@ from app.db import get_db
 from app.dependencies.auth import UserInfo, derive_scopes, require_scopes, invalidate_idp_cache
 from app.models.identity_provider import IdentityProvider
 from app.services.oidc import fetch_discovery, OIDCDiscoveryError
+from app.services.redaction import caller_error_detail, public_error_message
 from app.services.secrets import store_secret, delete_secret
 
 logger = logging.getLogger(__name__)
@@ -70,7 +71,11 @@ def _run_discovery(idp: IdentityProvider) -> None:
     except OIDCDiscoveryError:
         raise
     except Exception as e:
-        raise OIDCDiscoveryError(f"Unexpected error during discovery: {e}") from e
+        # Raised by a malformed document (a JSON array, a non-string endpoint).
+        # The message reaches the caller of create/update/refresh, so it says
+        # what kind of problem it was; the exception itself goes to the log.
+        logger.warning("OIDC discovery for %s failed unexpectedly: %r", idp.issuer_url, e, exc_info=e)
+        raise OIDCDiscoveryError("The discovery document is malformed") from None
 
 
 def _assert_group_mappings_within_caller_scopes(group_mappings: dict[str, list[str]], caller: UserInfo) -> None:
@@ -180,7 +185,9 @@ def create_identity_provider(
                 description=f"Client secret for IdP '{request.name}'",
             )
         except Exception as e:
-            raise HTTPException(status_code=502, detail=f"Failed to store client secret: {e}")
+            raise HTTPException(
+                status_code=502, detail=caller_error_detail(e, "Failed to store client secret", logger)
+            ) from None
 
     idp = IdentityProvider(
         name=request.name,
@@ -201,7 +208,7 @@ def create_identity_provider(
     try:
         _run_discovery(idp)
     except OIDCDiscoveryError as e:
-        raise HTTPException(status_code=422, detail=str(e))
+        raise HTTPException(status_code=422, detail=public_error_message(e)) from None
 
     _enforce_single_active(db, None, idp.status)
 
@@ -309,7 +316,9 @@ def update_identity_provider(
             )
             idp.client_secret_arn = client_secret_arn
         except Exception as e:
-            raise HTTPException(status_code=502, detail=f"Failed to store client secret: {e}")
+            raise HTTPException(
+                status_code=502, detail=caller_error_detail(e, "Failed to store client secret", logger)
+            ) from None
 
     if request.group_mappings is not None:
         idp.set_group_mappings(request.group_mappings)
@@ -318,7 +327,7 @@ def update_identity_provider(
         try:
             _run_discovery(idp)
         except OIDCDiscoveryError as e:
-            raise HTTPException(status_code=422, detail=str(e))
+            raise HTTPException(status_code=422, detail=public_error_message(e)) from None
 
     if request.status is not None:
         _enforce_single_active(db, idp.id, request.status)
@@ -366,7 +375,7 @@ def discover_identity_provider(
     try:
         _run_discovery(idp)
     except OIDCDiscoveryError as e:
-        raise HTTPException(status_code=422, detail=str(e))
+        raise HTTPException(status_code=422, detail=public_error_message(e)) from None
 
     db.commit()
     db.refresh(idp)
@@ -388,4 +397,4 @@ def test_discovery(
         result = fetch_discovery(issuer_url)
         return {"status": "ok", **result}
     except OIDCDiscoveryError as e:
-        return {"status": "error", "detail": str(e)}
+        return {"status": "error", "detail": public_error_message(e)}

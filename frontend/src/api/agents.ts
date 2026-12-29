@@ -1,5 +1,6 @@
 import { apiFetch } from "./client";
 import type {
+  RunLimits,
   AgentResponse,
   AgentRegisterRequest,
   AgentDeployRequest,
@@ -66,12 +67,6 @@ export function updateHarnessAgent(
   return apiFetch<AgentResponse>(`/api/agents/${id}/redeploy-harness`, {
     method: "PUT",
     body: JSON.stringify(request),
-  });
-}
-
-export function redeployAgent(id: number): Promise<AgentResponse> {
-  return apiFetch<AgentResponse>(`/api/agents/${id}/redeploy`, {
-    method: "POST",
   });
 }
 
@@ -153,6 +148,8 @@ export interface LoomDefaults {
   idle_timeout_seconds: number;
   max_lifetime_seconds: number;
   region: string;
+  /** Ceilings for run limits an owner leaves unset (issue #97); null = no limit. */
+  run_limits?: RunLimits;
 }
 
 export function fetchDefaults(): Promise<LoomDefaults> {

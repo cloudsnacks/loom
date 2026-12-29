@@ -335,6 +335,37 @@ class TestInvocationsRouter(unittest.TestCase):
     @patch("app.routers.invocations.derive_log_group")
     @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     @patch("app.routers.invocations.compute_client_duration")
+    def test_invoke_agent_error_hides_internal_exception_text(self, mock_compute_duration, mock_invoke,
+                                                              mock_derive_log_group, mock_compute_cold_start,
+                                                              mock_parse_agent_start, mock_get_log_events):
+        """An unexpected exception's text reaches the server log, not the caller:
+        neither the error event nor the stored invocation error carries it."""
+        mock_invoke.side_effect = RuntimeError("could not connect to db-primary.internal (10.0.3.7:5432)")
+
+        response = self.client.post(
+            f"/api/agents/{self.agent.id}/invoke",
+            json={"prompt": "Test prompt", "qualifier": "DEFAULT"}
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("event: error", response.text)
+        self.assertNotIn("db-primary.internal", response.text)
+        self.assertIn("see the server logs", response.text)
+        session = self.TestingSessionLocal()
+        try:
+            stored = session.query(Invocation).filter(Invocation.status == "error").all()
+            self.assertTrue(stored)
+            for invocation in stored:
+                self.assertNotIn("db-primary.internal", invocation.error_message or "")
+        finally:
+            session.close()
+
+    @patch("app.routers.invocations.get_log_events")
+    @patch("app.routers.invocations.parse_agent_start_time")
+    @patch("app.routers.invocations.compute_cold_start")
+    @patch("app.routers.invocations.derive_log_group")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
+    @patch("app.routers.invocations.compute_client_duration")
     def test_list_sessions(self, mock_compute_duration, mock_invoke, mock_derive_log_group,
                           mock_compute_cold_start, mock_parse_agent_start, mock_get_log_events):
         """Test listing sessions for an agent."""
@@ -586,6 +617,33 @@ class TestInvocationsRouter(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["live_status"], "streaming")
 
+    def test_invocation_persists_model_id(self):
+        """Test that model_id is persisted on the Invocation record."""
+        session = InvocationSession(
+            agent_id=self.agent.id,
+            session_id="model-id-session",
+            qualifier="DEFAULT",
+            status="pending",
+            created_at=datetime.utcnow(),
+        )
+        self.session.add(session)
+        self.session.commit()
+
+        inv = Invocation(
+            session_id="model-id-session",
+            invocation_id="model-id-inv",
+            status="pending",
+            prompt_text="test",
+            model_id="anthropic.claude-3-sonnet",
+            created_at=datetime.utcnow(),
+        )
+        self.session.add(inv)
+        self.session.commit()
+        self.session.refresh(inv)
+
+        self.assertEqual(inv.model_id, "anthropic.claude-3-sonnet")
+
+        
     def test_live_status_active_complete_session(self):
         """Test live_status is 'active' for a recently completed session."""
         session = InvocationSession(
@@ -713,6 +771,145 @@ class TestInvocationsRouter(unittest.TestCase):
         response = self.client.get(f"/api/agents/{self.agent.id}/sessions/error-recent-session")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["live_status"], "active")
+
+
+    def test_invoke_agent_blocked_by_usage_limit_returns_429(self):
+        """A usage limit already at/over threshold for the invoking user
+        must return 429 and must not create an Invocation row — the two
+        things the issue's own testing checklist calls out explicitly."""
+        from app.models.usage_limit import UsageLimit
+        import json
+
+        # Limits only apply to agents that report their usage.
+        self.agent.source, self.agent.agent_framework = "deploy", "strands"
+        limit = UsageLimit(
+            name="Local Dev Block",
+            scope=json.dumps({"type": "user", "username": "local-dev"}),
+            target=json.dumps({"type": "all"}),
+            measure="tokens",
+            threshold=1,
+            window="daily",
+            enforcement="block",
+        )
+        self.session.add(limit)
+        self.session.commit()
+
+        existing_session = InvocationSession(
+            agent_id=self.agent.id, session_id="pre-exhaust-session",
+            qualifier="DEFAULT", status="pending",
+            created_at=datetime.utcnow(), user_id="local-dev",
+        )
+        self.session.add(existing_session)
+        self.session.commit()
+
+        prior_inv = Invocation(
+            session_id="pre-exhaust-session", invocation_id="prior",
+            status="complete", prompt_text="t",
+            model_id="anthropic.claude-sonnet-4-6",
+            input_tokens=100, output_tokens=0, usage_source="agent_reported",
+            created_at=datetime.utcnow(),
+        )
+        self.session.add(prior_inv)
+        self.session.commit()
+
+        session_count_before = self.session.query(InvocationSession).count()
+        invocation_count_before = self.session.query(Invocation).count()
+
+        response = self.client.post(
+            f"/api/agents/{self.agent.id}/invoke",
+            json={"prompt": "This should be blocked", "qualifier": "DEFAULT"}
+        )
+
+        self.assertEqual(response.status_code, 429)
+        self.assertIn("Local Dev Block", response.json()["detail"])
+
+        session_count_after = self.session.query(InvocationSession).count()
+        invocation_count_after = self.session.query(Invocation).count()
+        self.assertEqual(
+            session_count_before, session_count_after,
+            "A blocked invoke must not create an orphaned InvocationSession row",
+        )
+        self.assertEqual(
+            invocation_count_before, invocation_count_after,
+            "A blocked invoke must not create a new Invocation row",
+        )
+
+    @patch("app.routers.invocations.get_log_events", return_value=[])
+    @patch("app.routers.invocations.parse_agent_start_time", return_value=None)
+    @patch("app.routers.invocations.compute_cold_start")
+    @patch("app.routers.invocations.derive_log_group", return_value="/aws/bedrock-agentcore/runtimes/t-DEFAULT")
+    @patch("app.backends.agentcore.agentcore_service.invoke_agent")
+    @patch("app.routers.invocations.compute_client_duration", return_value=1000.0)
+    def test_invoke_agent_under_a_throttle_rate_goes_ahead_with_a_warning(self, _duration, mock_invoke, *_):
+        """Issue #154: past the threshold but under the rate, the call goes
+        ahead, session_start says it's throttled, and its row is counted."""
+        from app.models.usage_limit import UsageLimit
+        import json
+        import re
+
+        mock_invoke.return_value = iter([{"type": "text", "content": "ok"}])
+        self.agent.source, self.agent.agent_framework = "deploy", "strands"
+        self.session.add(UsageLimit(
+            name="Local Dev Rate", scope=json.dumps({"type": "user", "username": "local-dev"}),
+            target=json.dumps({"type": "all"}), measure="tokens", threshold=1, window="daily",
+            enforcement="throttle", max_calls=2, per="minute",
+        ))
+        self.session.add(InvocationSession(
+            agent_id=self.agent.id, session_id="throttle-ok-session", qualifier="DEFAULT", status="complete",
+            created_at=datetime.utcnow(), user_id="local-dev",
+        ))
+        self.session.add(Invocation(
+            session_id="throttle-ok-session", invocation_id="throttle-ok-prior", status="complete",
+            prompt_text="t", model_id="anthropic.claude-sonnet-4-6", input_tokens=100,
+            usage_source="agent_reported", created_at=datetime.utcnow() - timedelta(seconds=20),
+        ))
+        self.session.commit()
+
+        response = self.client.post(f"/api/agents/{self.agent.id}/invoke",
+                                    json={"prompt": "in time", "qualifier": "DEFAULT"})
+        self.assertEqual(response.status_code, 200)
+        start = json.loads(re.search(r"event: session_start\ndata: ({.*?})\n", response.text).group(1))
+        self.assertIn("throttled to 2 calls per minute", start["usage_warnings"][0])
+
+        # That call now fills the rate.
+        blocked = self.client.post(f"/api/agents/{self.agent.id}/invoke",
+                                   json={"prompt": "too soon", "qualifier": "DEFAULT"})
+        self.assertEqual(blocked.status_code, 429)
+
+    def test_invoke_agent_over_a_throttle_rate_returns_429_with_retry_after(self):
+        """Issue #154: past a throttle limit's threshold and at its rate, the
+        call gets 429 with Retry-After and leaves no rows behind."""
+        from app.models.usage_limit import UsageLimit
+        import json
+
+        self.agent.source, self.agent.agent_framework = "deploy", "strands"
+        self.session.add(UsageLimit(
+            name="Local Dev Rate", scope=json.dumps({"type": "user", "username": "local-dev"}),
+            target=json.dumps({"type": "all"}), measure="tokens", threshold=1, window="daily",
+            enforcement="throttle", max_calls=1, per="minute",
+        ))
+        self.session.add(InvocationSession(
+            agent_id=self.agent.id, session_id="throttle-session", qualifier="DEFAULT", status="complete",
+            created_at=datetime.utcnow(), user_id="local-dev",
+        ))
+        self.session.add(Invocation(
+            session_id="throttle-session", invocation_id="throttle-prior", status="complete", prompt_text="t",
+            model_id="anthropic.claude-sonnet-4-6", input_tokens=100, usage_source="agent_reported",
+            created_at=datetime.utcnow() - timedelta(seconds=20),
+        ))
+        self.session.commit()
+        sessions_before = self.session.query(InvocationSession).count()
+        invocations_before = self.session.query(Invocation).count()
+
+        response = self.client.post(f"/api/agents/{self.agent.id}/invoke",
+                                    json={"prompt": "too soon", "qualifier": "DEFAULT"})
+
+        self.assertEqual(response.status_code, 429)
+        self.assertIn("throttled to 1 calls per minute", response.json()["detail"])
+        self.assertIn(int(response.headers["Retry-After"]), (40, 41))
+        self.assertEqual(self.session.query(InvocationSession).count(), sessions_before)
+        self.assertEqual(self.session.query(Invocation).count(), invocations_before)
+    
 
 
 if __name__ == "__main__":

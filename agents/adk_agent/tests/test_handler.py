@@ -27,12 +27,12 @@ def _text_event(text: str, partial: bool = True, author: str = "loom_agent"):
     return event
 
 
-def _tool_use_event(name: str, call_id: str = "fc-1"):
+def _tool_use_event(name: str, call_id: str = "fc-1", partial: bool = False):
     event = MagicMock()
     event.error_message = None
     fc = types.FunctionCall(name=name, id=call_id, args={})
     event.content = types.Content(role="model", parts=[types.Part(function_call=fc)])
-    event.partial = False
+    event.partial = partial
     event.turn_complete = None
     return event
 
@@ -146,6 +146,17 @@ class TestRunTurn(unittest.IsolatedAsyncioTestCase):
         events = await self._collect([_tool_use_event("search_tool")])
         self.assertEqual(events, [{"tool_use": {"name": "search_tool", "id": "fc-1"}}])
 
+    async def test_streamed_tool_call_reported_once(self) -> None:
+        # SSE streaming sends a partial event per argument chunk before the
+        # final call; only the final one runs, so only it is reported.
+        partials = [_tool_use_event("browser_navigate", partial=True) for _ in range(6)]
+        events = await self._collect([*partials, _tool_use_event("browser_navigate")])
+        self.assertEqual(events, [{"tool_use": {"name": "browser_navigate", "id": "fc-1"}}])
+
+    async def test_partial_tool_call_alone_not_reported(self) -> None:
+        events = await self._collect([_tool_use_event("browser_navigate", partial=True)])
+        self.assertEqual(events, [])
+
     async def test_confirmation_request_yielded_as_interrupt(self) -> None:
         events = await self._collect([_confirmation_event("dangerous_tool", call_id="fc-99")])
         self.assertEqual(len(events), 1)
@@ -181,7 +192,7 @@ class TestInvokeEntrypoint(unittest.IsolatedAsyncioTestCase):
     async def test_normal_prompt_routes_to_run_turn(self) -> None:
         captured = {}
 
-        async def fake_run_turn(session_id, actor_id, content, runtime_model_id=None):
+        async def fake_run_turn(session_id, actor_id, content, runtime_model_id=None, **kwargs):
             captured["session_id"] = session_id
             captured["actor_id"] = actor_id
             captured["content"] = content
@@ -195,10 +206,27 @@ class TestInvokeEntrypoint(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured["actor_id"], "a1")
         self.assertEqual(captured["content"].parts[0].text, "hi")
 
+    async def test_run_limits_forwarded_on_prompt_and_resume(self) -> None:
+        captured: list = []
+
+        async def fake_run_turn(session_id, actor_id, content, runtime_model_id=None, **kwargs):
+            captured.append(kwargs.get("run_limits_request"))
+            yield "ok"
+
+        limits = {"max_iterations": 4}
+        with patch("src.handler._run_turn", side_effect=fake_run_turn), \
+             patch("src.handler._pending_input_too_large", new=AsyncMock(return_value=False)):
+            [e async for e in invoke({"prompt": "hi", "run_limits": limits})]
+            [e async for e in invoke({
+                "run_limits": limits,
+                "interruptResponse": [{"interruptResponse": {"interruptId": "i1", "response": "y"}}],
+            })]
+        self.assertEqual(captured, [limits, limits])
+
     async def test_interrupt_response_builds_confirmation_content(self) -> None:
         captured = {}
 
-        async def fake_run_turn(session_id, actor_id, content, runtime_model_id=None):
+        async def fake_run_turn(session_id, actor_id, content, runtime_model_id=None, **kwargs):
             captured["content"] = content
             yield "resumed"
 
@@ -231,7 +259,7 @@ class TestInvokeAppliesApprovalPolicies(unittest.IsolatedAsyncioTestCase):
     """
 
     async def _invoke(self, payload):
-        async def fake_run_turn(session_id, actor_id, content, runtime_model_id=None):
+        async def fake_run_turn(session_id, actor_id, content, runtime_model_id=None, **kwargs):
             yield "ok"
 
         with patch("src.handler._run_turn", side_effect=fake_run_turn):

@@ -4,6 +4,8 @@ import logging
 import time
 from typing import Any
 
+from app.services.redaction import CallerSafeError
+
 logger = logging.getLogger(__name__)
 
 # In-memory cache: secret_name -> (value, expiry_time)
@@ -49,7 +51,9 @@ def _kind(name: str) -> str:
     return "secret"
 
 
-def store_secret(name: str, secret_value: str, region: str, description: str = "") -> str:
+def store_secret(
+    name: str, secret_value: str, region: str, description: str = "", tags: dict[str, str] | None = None,
+) -> str:
     """
     Store a secret in AWS Secrets Manager.
 
@@ -58,18 +62,21 @@ def store_secret(name: str, secret_value: str, region: str, description: str = "
         secret_value: The secret string to store
         region: AWS region name
         description: Optional description for the secret
+        tags: Optional tags. Applied on create and also to an existing secret
+            being overwritten, so a secret created before a tag was required
+            picks it up on its next write.
 
     Returns:
         The ARN of the created secret
     """
     import boto3
 
-    from app.services.redaction import redacted_error
+    from app.services.redaction import public_error_message, redact, redacted_error
 
     client = boto3.client("secretsmanager", region_name=region)
 
     try:
-        return _write_secret(client, name, secret_value, description)
+        return _write_secret(client, name, secret_value, description, tags)
     except Exception as e:
         # The request body carried the secret, and AWS validation errors can
         # echo an offending parameter back. Re-raise with the value scrubbed
@@ -81,13 +88,20 @@ def store_secret(name: str, secret_value: str, region: str, description: str = "
         # and a credential-shaped string in an error that gets logged costs a
         # scanner finding and a security review every time, for no diagnostic
         # gain. The AWS error code is what is actually useful here.
+        # The scrubbed exception text is logged here; the message the callers
+        # pass on to the API keeps only the AWS error code and message.
+        logger.warning("Secret write failed: %s", redacted_error(e, secret_value))
         raise SecretWriteError(
-            f"Could not write the secret: {redacted_error(e, secret_value)}"
+            f"Could not write the secret: {redact(public_error_message(e), secret_value)}"
         ) from None
 
 
-class SecretWriteError(RuntimeError):
-    """A secret could not be written. Message is scrubbed of the value."""
+class SecretWriteError(CallerSafeError, RuntimeError):
+    """A secret could not be written.
+
+    Caller-safe: the message is the AWS error code and message, scrubbed of
+    the value, or a generic reason. The full scrubbed error is logged.
+    """
 
 
 def put_secret_value(secret_id: str, secret_value: str, region: str) -> str:
@@ -107,13 +121,15 @@ def put_secret_value(secret_id: str, secret_value: str, region: str) -> str:
     return response["ARN"]
 
 
-def _write_secret(client, name: str, secret_value: str, description: str) -> str:
+def _write_secret(
+    client, name: str, secret_value: str, description: str, tags: dict[str, str] | None = None,
+) -> str:
+    tag_list = [{"Key": k, "Value": v} for k, v in (tags or {}).items()]
     try:
-        response = client.create_secret(
-            Name=name,
-            Description=description,
-            SecretString=secret_value,
-        )
+        create_args: dict[str, Any] = {"Name": name, "Description": description, "SecretString": secret_value}
+        if tag_list:
+            create_args["Tags"] = tag_list
+        response = client.create_secret(**create_args)
         arn = response["ARN"]
         logger.info("Created a %s secret", _kind(name))
         return arn
@@ -124,6 +140,8 @@ def _write_secret(client, name: str, secret_value: str, description: str) -> str
             SecretString=secret_value,
         )
         arn = response["ARN"]
+        if tag_list:
+            client.tag_resource(SecretId=name, Tags=tag_list)
         logger.info("Updated an existing %s secret", _kind(name))
         return arn
     except client.exceptions.InvalidRequestException as e:
@@ -135,6 +153,8 @@ def _write_secret(client, name: str, secret_value: str, description: str) -> str
                 SecretString=secret_value,
             )
             arn = response["ARN"]
+            if tag_list:
+                client.tag_resource(SecretId=name, Tags=tag_list)
             logger.info("Restored and updated a %s secret (was pending deletion)", _kind(name))
             return arn
         raise

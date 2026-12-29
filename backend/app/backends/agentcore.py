@@ -101,12 +101,11 @@ class AgentCoreBackend:
         if harness_id:
             raw = harness_service.update_harness(harness_id=harness_id, region=region, **spec.options)
         else:
-            raw = deployment_service.update_runtime(
-                runtime_id=self._runtime_id(ref),
-                description=spec.description,
-                region=region,
-                **spec.options,
-            )
+            options = dict(spec.options)
+            # update_runtime keeps a description it isn't given and removes one given as None.
+            if spec.description is not None:
+                options["description"] = spec.description or None
+            raw = deployment_service.update_runtime(runtime_id=self._runtime_id(ref), region=region, **options)
         return Deployment(ref=ref, status=self._status_of(raw), raw=raw)
 
     def status(self, ref: BackendRef) -> DeploymentStatus:
@@ -137,7 +136,7 @@ class AgentCoreBackend:
         if not arn:
             raise BackendError("AgentCore reference has no arn")
         if ref.get("harness_id"):
-            if "tool_use_id" in request.options:
+            if "results" in request.options:
                 return harness_service.resume_harness_stream(
                     harness_arn=arn,
                     session_id=request.session_id,

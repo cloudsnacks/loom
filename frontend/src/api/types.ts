@@ -1,4 +1,6 @@
 // Agent types
+export type BrowserNetworkMode = "PUBLIC" | "VPC";
+
 export interface AgentResponse {
   id: number;
   arn: string;
@@ -34,6 +36,8 @@ export interface AgentResponse {
   cost_summary: {
     total_input_tokens: number;
     total_output_tokens: number;
+    total_cache_read_input_tokens?: number;
+    total_cache_write_input_tokens?: number;
     total_model_cost: number;
     total_runtime_cost: number;
     total_memory_cost: number;
@@ -44,9 +48,15 @@ export interface AgentResponse {
   mcp_names: string[];
   a2a_names: string[];
   harness_id: string | null;
+  /** False when the agent doesn't report token usage, so usage limits skip it. */
+  usage_tracked?: boolean;
   registry_record_id: string | null;
   registry_status: string | null;
   code_interpreter_id?: string | null;
+  browser_id?: string | null;
+  browser_enabled?: boolean;
+  /** Managed agents: callers may add their own inline functions to a run (issue #97). */
+  caller_tools_enabled?: boolean;
   code_interpreter_status?: string | null;
   vpc_config_id: number | null;
   status_reason?: string | null;
@@ -60,6 +70,28 @@ export interface AgentResponse {
   guardrail_supported: GuardrailSupport;
   /** GetGuardrail summary stored at the last deploy/update (or refresh) — rendering it never calls Bedrock. */
   guardrail_details?: GuardrailDetails | null;
+  /** Bedrock prompt caching baked in at the last deploy (issue #94); null = off. */
+  prompt_cache?: PromptCacheConfig | null;
+  /** Per-run ceilings baked in at the last deploy (issue #97); a caller can only lower them. */
+  run_limits?: RunLimits | null;
+  /** Managed agents: the harness's allowed tools; null = every tool. */
+  allowed_tools?: string[] | null;
+}
+
+export type RunLimitName = "max_iterations" | "timeout_seconds" | "max_output_tokens";
+
+/** Per-run limits (issue #97). null/absent = no limit on that dimension. */
+export interface RunLimits {
+  max_iterations?: number | null;
+  timeout_seconds?: number | null;
+  max_output_tokens?: number | null;
+}
+
+export type PromptCacheTtl = "5m" | "1h";
+
+export interface PromptCacheConfig {
+  enabled: boolean;
+  ttl: PromptCacheTtl;
 }
 
 // Bedrock Guardrails (issue #17, CONTRACT 5)
@@ -254,10 +286,19 @@ export interface AgentHarnessDeployRequest {
   harness_max_iterations: number | null;
   harness_max_tokens: number | null;
   harness_tools?: Record<string, unknown>[];
+  run_limits?: RunLimits | null;
+  /** The harness's allowedTools: names or '*', '@builtin', '@server', '@server/tool'. Omit for every tool. */
+  allowed_tools?: string[] | null;
   code_interpreter_enabled: boolean;
   code_interpreter_region: string;
   code_interpreter_network_mode: string;
   code_interpreter_role_id: number | null;
+  /** The AgentCore Browser tool (issue #97). Loom creates the agent's own browser. */
+  browser_enabled?: boolean;
+  /** VPC needs the agent itself deployed into a VPC. */
+  browser_network_mode?: BrowserNetworkMode;
+  /** Let callers add their own inline functions to a run and answer them (issue #97). */
+  caller_tools_enabled?: boolean;
   guardrail?: GuardrailRequest | null;
 }
 
@@ -303,8 +344,14 @@ export interface AgentDeployRequest {
   code_interpreter_region: string;
   code_interpreter_network_mode: string;
   code_interpreter_role_id: number | null;
+  /** The AgentCore Browser tool (issue #97). Loom creates the agent's own browser. */
+  browser_enabled?: boolean;
+  /** VPC needs the agent itself deployed into a VPC. */
+  browser_network_mode?: BrowserNetworkMode;
   tags?: Record<string, string>;
   guardrail?: GuardrailRequest | null;
+  prompt_cache?: PromptCacheConfig | null;
+  run_limits?: RunLimits | null;
 }
 
 export interface AgentDeployMeta {
@@ -418,6 +465,12 @@ export interface InvokeRequest {
   /** Runtime guardrail selection — must match the agent's primary or an `allowed` entry. */
   guardrail_id?: string;
   guardrail_version?: string;
+  /** Per-run limits (issue #97): each can only lower the agent's ceiling. */
+  max_iterations?: number;
+  timeout_seconds?: number;
+  max_output_tokens?: number;
+  /** Managed agents only: a subset of the agent's allowed tools. */
+  allowed_tools?: string[];
 }
 
 export interface InvocationResponse {
@@ -439,6 +492,10 @@ export interface InvocationResponse {
   response_text: string | null;
   input_tokens: number | null;
   output_tokens: number | null;
+  cache_read_input_tokens?: number | null;
+  cache_write_input_tokens?: number | null;
+  model_calls?: number | null;
+  usage_source?: string | null;
   estimated_cost: number | null;
   compute_cost: number | null;
   compute_cpu_cost: number | null;
@@ -631,6 +688,8 @@ export interface AuthorizerConfigCreateRequest {
   user_client_id?: string;
   user_client_secret?: string;
   user_redirect_uri?: string;
+  /** Resource tags from a tag profile. Must include loom:group. */
+  tags?: Record<string, string>;
 }
 
 export interface AuthorizerConfigUpdateRequest {
@@ -735,6 +794,19 @@ export interface SSESessionStart {
   token_source?: string;
   has_token?: boolean;
   user_token?: SSETokenInfo;
+  /** The limits this run is held to (issue #97). */
+  run_limits?: RunLimits;
+  /** Limits the request asked to raise, held at the agent's ceiling instead. */
+  run_limits_clamped?: RunLimitName[];
+  /** Managed agents: the allowed tools this run was sent with. */
+  allowed_tools?: string[];
+  usage_warnings?: string[];
+}
+
+/** A run limit ended the agent's loop before it finished (issue #97). */
+export interface SSELimitReached {
+  limit: RunLimitName;
+  stop_reason: string;
 }
 
 export interface SSEChunk {
@@ -753,6 +825,10 @@ export interface SSESessionEnd {
   agent_start_time: number | null;
   input_tokens: number | null;
   output_tokens: number | null;
+  cache_read_input_tokens?: number | null;
+  cache_write_input_tokens?: number | null;
+  model_calls?: number | null;
+  usage_source?: string | null;
   estimated_cost: number | null;
   compute_cost: number | null;
   compute_cpu_cost: number | null;
@@ -779,6 +855,10 @@ export interface SSEApprovalRequest {
   request_id: string;
   tool_name: string;
   tool_input_summary: string;
+  /** UTF-8 bytes of the full input; null when the agent predates size reporting. */
+  tool_input_size?: number | null;
+  /** True when the summary is only part of the input. Such a request can't be approved. */
+  tool_input_truncated?: boolean;
   policy_name: string;
   policy_type: string;
   approval_mode: string;
@@ -812,6 +892,25 @@ export interface ApprovalPolicy {
   agent_scope: Record<string, unknown>;
   approval_cache_ttl: number;
   enabled: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface UsageLimit {
+  id: number;
+  name: string;
+  scope: { type: "user"; username: string } | { type: "group"; group: string };
+  target: { type: "all" } | { type: "model"; model_id: string } | { type: "family"; family: string };
+  measure: "tokens" | "budget";
+  threshold: number;
+  window: "daily" | "weekly" | "monthly" | "rolling";
+  enforcement: "warn" | "throttle" | "block";
+  /** Throttle only (issue #154): calls allowed per `per` once over the threshold. */
+  max_calls: number | null;
+  per: "minute" | "hour" | null;
+  enabled: boolean;
+  /** Measured usage in the current window, computed when the limit is read. */
+  current_usage: number;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -1161,6 +1260,8 @@ export interface AgentCostSummary {
   total_invocations: number;
   total_input_tokens: number;
   total_output_tokens: number;
+  total_cache_read_input_tokens?: number;
+  total_cache_write_input_tokens?: number;
   total_estimated_cost: number;
   total_compute_cpu_cost: number;
   total_compute_memory_cost: number;
@@ -1169,6 +1270,57 @@ export interface AgentCostSummary {
   total_stm_cost: number;
   total_ltm_cost: number;
   avg_cost_per_invocation: number;
+  /** False when nothing is known about what its runs cost. */
+  priced?: boolean;
+}
+
+/** Dimension a cost breakdown is grouped by (issue #21). */
+export type CostBreakdownDimension = "agent" | "user" | "idp_group" | "agent_group" | "day";
+
+/** Summed cost fields, shared by a breakdown row and its totals. */
+export interface CostBreakdownCosts {
+  total_invocations: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cache_read_input_tokens: number;
+  total_cache_write_input_tokens: number;
+  total_estimated_cost: number;
+  total_compute_cpu_cost: number;
+  total_compute_memory_cost: number;
+  total_idle_cpu_cost: number;
+  total_idle_memory_cost: number;
+  total_stm_cost: number;
+  total_ltm_cost: number;
+  model_cost: number;
+  runtime_cost: number;
+  memory_cost: number;
+  total_cost: number;
+  avg_cost_per_invocation: number;
+}
+
+export interface CostBreakdownRow extends CostBreakdownCosts {
+  /** Stable key: agent ID, username, group or date. "" is the Unattributed / Untagged row. */
+  key: string;
+  label: string;
+}
+
+export interface CostBreakdownFacets {
+  agents: { id: number; name: string }[];
+  users?: string[];
+  idp_groups?: string[];
+  agent_groups?: string[];
+}
+
+export interface CostBreakdownResponse {
+  dimension: CostBreakdownDimension;
+  days: number;
+  /** "all" (super-admin), "group" (the caller's groups) or "self" (own usage only). */
+  scope: "all" | "group" | "self";
+  /** True for IdP groups: a session counts in each of its user's groups. */
+  rows_overlap: boolean;
+  rows: CostBreakdownRow[];
+  totals: CostBreakdownCosts;
+  facets: CostBreakdownFacets;
 }
 
 export interface CostDashboardResponse {
@@ -1177,6 +1329,8 @@ export interface CostDashboardResponse {
   total_invocations: number;
   total_input_tokens: number;
   total_output_tokens: number;
+  total_cache_read_input_tokens?: number;
+  total_cache_write_input_tokens?: number;
   total_estimated_cost: number;
   total_compute_cpu_cost: number;
   total_compute_memory_cost: number;

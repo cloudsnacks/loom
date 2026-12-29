@@ -5,16 +5,16 @@ import os
 from typing import Optional
 
 from strands import Agent
-from strands.models import Model
+from strands.models import CacheConfig, Model
 from strands.models.bedrock import BedrockModel
 from strands.models.openai import OpenAIModel
 from strands.models.anthropic import AnthropicModel
 from strands.models.litellm import LiteLLMModel
 
-from strands_tools.code_interpreter import AgentCoreCodeInterpreter
-
 from src.config import AgentConfig, MCPServerConfig
 from src.integrations.approval import ApprovalHook
+from src.integrations.browser import build_browser_tools
+from src.integrations.code_interpreter import AgentCoreCodeInterpreterTools, build_code_interpreter_tools
 from src.integrations.guardrails import enforce_applies
 from src.integrations.mcp_client import build_mcp_clients, create_mcp_clients, has_oauth2_servers, _install_logging_callback, TokenInfoHook
 from src.integrations.a2a_client import create_a2a_clients
@@ -63,6 +63,14 @@ def _build_model(config: AgentConfig) -> Model:
                 guardrail.guardrail_id, guardrail.guardrail_version,
                 guardrail.stream_processing_mode, guardrail.redact_history,
             )
+        if config.prompt_cache is not None:
+            # "auto" places cache points on the tools, system prompt and latest
+            # message for Claude models, and leaves other models uncached.
+            # One TTL everywhere keeps Bedrock's non-increasing-TTL rule.
+            model_kwargs["cache_config"] = CacheConfig(
+                strategy="auto", ttl=config.prompt_cache.ttl, system_prompt_ttl=True, tools_ttl=True,
+            )
+            logger.info("Prompt caching enabled for BedrockModel (ttl=%s)", config.prompt_cache.ttl)
         return BedrockModel(**model_kwargs)
 
     if provider not in ("openai", "anthropic", "litellm"):
@@ -119,7 +127,9 @@ def _build_model(config: AgentConfig) -> Model:
     )
 
 
-def build_agent(config: AgentConfig, defer_mcp: bool = False) -> tuple[Agent, ApprovalHook, "AgentCoreCodeInterpreter | None"]:
+def build_agent(
+    config: AgentConfig, defer_mcp: bool = False
+) -> tuple[Agent, ApprovalHook, AgentCoreCodeInterpreterTools | None]:
     """Build a Strands Agent from the provided configuration.
 
     Initializes the Bedrock model, loads enabled integrations
@@ -141,7 +151,7 @@ def build_agent(config: AgentConfig, defer_mcp: bool = False) -> tuple[Agent, Ap
 
     tools: list = []
     hooks: list = []
-    ci: "AgentCoreCodeInterpreter | None" = None
+    ci: AgentCoreCodeInterpreterTools | None = None
 
     # MCP tool clients (R3) — may be deferred for authenticated servers
     if not defer_mcp and config.integrations.mcp_servers:
@@ -160,16 +170,18 @@ def build_agent(config: AgentConfig, defer_mcp: bool = False) -> tuple[Agent, Ap
                 tools.extend(a2a_clients)
                 logger.info("Loaded %d A2A client(s)", len(a2a_clients))
 
-    # Code Interpreter tool
+    # Code Interpreter tools (AgentCore sandbox; see integrations/code_interpreter.py)
     if config.integrations.code_interpreter.enabled:
-        ci_kwargs: dict = {}
-        if config.integrations.code_interpreter.region:
-            ci_kwargs["region"] = config.integrations.code_interpreter.region
-        if config.integrations.code_interpreter.identifier:
-            ci_kwargs["identifier"] = config.integrations.code_interpreter.identifier
-        ci = AgentCoreCodeInterpreter(**ci_kwargs)
-        tools.append(ci.code_interpreter)
-        logger.info("Loaded Code Interpreter tool (region=%s)", ci_kwargs.get("region", "default"))
+        ci_tools, ci = build_code_interpreter_tools(config.integrations.code_interpreter)
+        tools.extend(ci_tools)
+        logger.info("Loaded %d Code Interpreter tool(s) (region=%s)", len(ci_tools), ci.region)
+
+    # Browser tools (AgentCore Browser; see integrations/browser.py). The
+    # handler stops their session at the end of each invocation.
+    if config.integrations.browser.enabled:
+        browser_tools, browser = build_browser_tools(config.integrations.browser)
+        tools.extend(browser_tools)
+        logger.info("Loaded %d browser tool(s) (browser=%s)", len(browser_tools), browser.identifier)
 
     # Approval hook (HITL Method 1) — policies injected at invocation time
     approval_hook = ApprovalHook(agent_tags=config.tags if hasattr(config, "tags") else None)

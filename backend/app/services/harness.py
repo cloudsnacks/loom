@@ -53,6 +53,38 @@ def _build_model_config(
     return {"bedrockModelConfig": cfg}
 
 
+# Harness tool types Loom builds server-side from the agent's own resources.
+SERVER_BUILT_TOOL_TYPES = ("agentcore_browser", "agentcore_code_interpreter")
+
+
+def with_server_built_tools(
+    invoke_tools: list[dict[str, Any]] | None, deploy_tools: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    """Add the agent's own browser and code interpreter to an invoke-time tool list.
+
+    InvokeHarness ``tools`` replaces the harness's configured tools for that
+    call rather than adding to them (checked live, December 2026). Loom sends
+    a list whenever the agent has MCP tools, so without this the model loses
+    the browser and code interpreter configured at deploy time. They come from
+    the stored ``deploy_tools`` and win over any same-named or same-typed
+    entry, so nothing else in the list can stand in for them. ``None`` (send
+    no list, use the harness's own tools) is returned unchanged.
+    """
+    if invoke_tools is None:
+        return None
+    server_built = [
+        json.loads(json.dumps(tool))
+        for tool in (deploy_tools or [])
+        if isinstance(tool, dict) and tool.get("type") in SERVER_BUILT_TOOL_TYPES
+    ]
+    names = {tool.get("name") for tool in server_built}
+    kept = [
+        tool for tool in invoke_tools
+        if isinstance(tool, dict) and tool.get("type") not in SERVER_BUILT_TOOL_TYPES and tool.get("name") not in names
+    ]
+    return kept + server_built
+
+
 def create_harness(
     name: str,
     execution_role_arn: str,
@@ -63,6 +95,8 @@ def create_harness(
     allowed_tools: list[str] | None = None,
     max_iterations: int | None = None,
     max_tokens: int | None = None,
+    timeout_seconds: int | None = None,
+    max_output_tokens: int | None = None,
     authorizer_config: dict[str, Any] | None = None,
     network_mode: str = "PUBLIC",
     vpc_subnet_ids: list[str] | None = None,
@@ -101,6 +135,12 @@ def create_harness(
 
     if max_iterations is not None:
         params["maxIterations"] = max_iterations
+    if timeout_seconds is not None:
+        params["timeoutSeconds"] = timeout_seconds
+    if max_output_tokens is not None:
+        # Harness-level maxTokens: output tokens across the whole invocation.
+        # The per-model-call cap is the model config's maxTokens (max_tokens).
+        params["maxTokens"] = max_output_tokens
     if authorizer_config:
         params["authorizerConfiguration"] = authorizer_config
 
@@ -158,6 +198,8 @@ def update_harness(
     allowed_tools: list[str] | None = None,
     max_iterations: int | None = None,
     max_tokens: int | None = None,
+    timeout_seconds: int | None = None,
+    max_output_tokens: int | None = None,
     authorizer_config: dict[str, Any] | None = None,
     network_mode: str | None = None,
     vpc_subnet_ids: list[str] | None = None,
@@ -192,6 +234,10 @@ def update_harness(
         params["allowedTools"] = ["*"]
     if max_iterations is not None:
         params["maxIterations"] = max_iterations
+    if timeout_seconds is not None:
+        params["timeoutSeconds"] = timeout_seconds
+    if max_output_tokens is not None:
+        params["maxTokens"] = max_output_tokens
     if authorizer_config is not None:
         params["authorizerConfiguration"] = {"optionalValue": authorizer_config}
 
@@ -336,26 +382,40 @@ def invoke_harness_stream(
     if stream is None:
         return
 
-    total_input_tokens = 0
-    total_output_tokens = 0
-    current_tool_name: str | None = None
-    current_tool_use_id: str | None = None
-    current_tool_input_chunks: list[str] = []
+    yield from _translate_stream(stream, guardrail_ref)
+
+
+def _translate_stream(
+    stream: Any, guardrail_ref: dict[str, str] | None = None,
+) -> Generator[dict[str, Any], None, None]:
+    """Translate one InvokeHarness event stream into Loom's chunk dicts.
+
+    Yields text, tool_use, guardrail, metadata and limit_reached chunks, and
+    finally ``tool_use_stop`` when the run stopped waiting for inline
+    function results. ``calls`` lists every toolUse block of the last model
+    message, in order: parallel inline calls arrive together before one
+    stop. The router picks out the inline functions it has to answer.
+    """
+    stream_usage = _StreamUsage()
+    calls: list[dict[str, Any]] = []
+    inputs: dict[str, list[str]] = {}
+    current_id: str | None = None
     stop_reason: str | None = None
     guardrail_trace: dict[str, Any] | None = None
 
     for event in stream:
         logger.debug("Harness raw event: %s", event)
         if "contentBlockStart" in event:
-            start = event["contentBlockStart"].get("start", {})
-            tool_use = start.get("toolUse")
+            tool_use = event["contentBlockStart"].get("start", {}).get("toolUse")
             if tool_use:
-                current_tool_name = tool_use.get("name")
-                current_tool_use_id = tool_use.get("toolUseId")
-                current_tool_input_chunks = []
-                logger.info("Harness tool_use start: name=%s id=%s", current_tool_name, current_tool_use_id)
-                if current_tool_name:
-                    yield {"type": "structured", "content": {"tool_use": {"name": current_tool_name}}}
+                current_id = tool_use.get("toolUseId")
+                name = tool_use.get("name")
+                logger.info("Harness tool_use start: name=%s id=%s", name, current_id)
+                if current_id:
+                    calls.append({"tool_use_id": current_id, "tool_name": name})
+                    inputs[current_id] = []
+                if name:
+                    yield {"type": "structured", "content": {"tool_use": {"name": name}}}
 
         elif "contentBlockDelta" in event:
             delta = event["contentBlockDelta"].get("delta", {})
@@ -363,26 +423,25 @@ def invoke_harness_stream(
             if text:
                 yield {"type": "text", "content": text}
             tool_use_delta = delta.get("toolUse")
-            if tool_use_delta:
+            if tool_use_delta and current_id in inputs:
                 input_chunk = tool_use_delta.get("input", "")
                 if input_chunk:
-                    current_tool_input_chunks.append(input_chunk)
+                    inputs[current_id].append(input_chunk)
 
         elif "contentBlockStop" in event:
-            current_tool_name = None
+            current_id = None
 
         elif "messageStart" in event:
-            pass
+            # Only the last message's calls can be the ones the run waits on.
+            calls, inputs, current_id = [], {}, None
 
         elif "messageStop" in event:
             stop_reason = event["messageStop"].get("stopReason")
-            logger.info("Harness messageStop: stopReason=%s current_tool=%s current_tool_use_id=%s", stop_reason, current_tool_name, current_tool_use_id)
+            logger.info("Harness messageStop: stopReason=%s calls=%d", stop_reason, len(calls))
 
         elif "metadata" in event:
             meta = event["metadata"]
-            usage = meta.get("usage", {})
-            total_input_tokens += usage.get("inputTokens", 0)
-            total_output_tokens += usage.get("outputTokens", 0)
+            stream_usage.add(meta.get("usage"))
             trace_guardrail = (meta.get("trace") or {}).get("guardrail")
             if isinstance(trace_guardrail, dict):
                 guardrail_trace = trace_guardrail
@@ -405,32 +464,85 @@ def invoke_harness_stream(
             }},
         }
 
-    if total_input_tokens > 0 or total_output_tokens > 0:
-        yield {
-            "type": "metadata",
-            "content": {
-                "input_tokens": total_input_tokens,
-                "output_tokens": total_output_tokens,
-                "total_tokens": total_input_tokens + total_output_tokens,
-            },
-        }
+    usage_event = stream_usage.event()
+    if usage_event is not None:
+        yield usage_event
 
-    # When the stream stops for an inline tool_use, yield a special event
-    # so the caller can handle the HITL loop (wait for user, then resume).
-    if stop_reason == "tool_use" and current_tool_use_id:
-        tool_input_str = "".join(current_tool_input_chunks)
-        tool_input: dict[str, Any] = {}
-        if tool_input_str:
-            try:
-                tool_input = json.loads(tool_input_str)
-            except (json.JSONDecodeError, TypeError):
-                pass
+    limit_event = _limit_event(stop_reason)
+    if limit_event is not None:
+        yield limit_event
+
+    # The run is waiting for inline function results (approvals or the
+    # caller's tools); the router answers them and resumes.
+    if stop_reason == "tool_use" and calls:
+        for call in calls:
+            raw = "".join(inputs.get(call["tool_use_id"], []))
+            parsed: Any = {}
+            if raw:
+                try:
+                    parsed = json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    parsed = {}
+            call["tool_input"] = parsed if isinstance(parsed, dict) else {}
+        first = calls[0]
         yield {
             "type": "tool_use_stop",
             "content": {
-                "tool_use_id": current_tool_use_id,
-                "tool_name": current_tool_name,
-                "tool_input": tool_input,
+                "calls": calls,
+                # The first call, for callers that read one.
+                "tool_use_id": first["tool_use_id"],
+                "tool_name": first["tool_name"],
+                "tool_input": first["tool_input"],
+            },
+        }
+
+
+def _limit_event(stop_reason: str | None) -> dict[str, Any] | None:
+    """A limit_reached chunk when the harness stopped on a run limit (issue #97)."""
+    from app.services.run_limits import HARNESS_LIMIT_STOP_REASONS, limit_reached_event
+
+    limit = HARNESS_LIMIT_STOP_REASONS.get(stop_reason or "")
+    return limit_reached_event(limit, stop_reason or "") if limit else None
+
+
+class _StreamUsage:
+    """Sums a harness stream's ``metadata.usage`` blocks (one per model call).
+
+    ``event()`` is the ``metadata`` chunk the router sums across legs, or
+    None if the stream carried no usage at all — the router then knows to
+    estimate the leg (issue #97: a leg ending in ``tool_use`` has been seen
+    to emit no ``metadata`` event).
+    """
+
+    _KEYS = {
+        "input_tokens": "inputTokens",
+        "output_tokens": "outputTokens",
+        "cache_read_input_tokens": "cacheReadInputTokens",
+        "cache_write_input_tokens": "cacheWriteInputTokens",
+    }
+
+    def __init__(self) -> None:
+        self.totals = dict.fromkeys(self._KEYS, 0)
+        self.model_calls = 0
+
+    def add(self, usage: Any) -> None:
+        if not isinstance(usage, dict) or not usage:
+            return
+        self.model_calls += 1
+        for attr, key in self._KEYS.items():
+            value = usage.get(key, 0)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                self.totals[attr] += value
+
+    def event(self) -> dict[str, Any] | None:
+        if not self.model_calls:
+            return None
+        return {
+            "type": "metadata",
+            "content": {
+                **self.totals,
+                "total_tokens": sum(self.totals.values()),
+                "model_calls": self.model_calls,
             },
         }
 
@@ -438,21 +550,36 @@ def invoke_harness_stream(
 def resume_harness_stream(
     harness_arn: str,
     session_id: str,
-    tool_use_id: str,
-    tool_name: str,
-    tool_input: dict[str, Any],
-    tool_result_content: str,
+    results: list[dict[str, Any]],
     region: str,
-    tool_result_status: str = "success",
     tools: list[dict[str, Any]] | None = None,
     access_token: str | None = None,
     actor_id: str | None = None,
     user_access_token: str | None = None,
+    allowed_tools: list[str] | None = None,
+    max_iterations: int | None = None,
+    timeout_seconds: int | None = None,
+    max_tokens: int | None = None,
+    guardrail_ref: dict[str, str] | None = None,
+    model_id: str | None = None,
+    provider: str = "bedrock",
+    litellm_api_key_arn: str | None = None,
+    litellm_api_base: str | None = None,
+    additional_params: dict[str, Any] | None = None,
 ) -> Generator[dict[str, Any], None, None]:
-    """Re-invoke a harness with a toolResult to resume after an inline function call.
+    """Re-invoke a harness with toolResults to resume a run stopped on inline functions.
 
-    Sends the assistant toolUse turn followed by the user toolResult turn so the
-    Converse API sees a matching pair.
+    ``results`` holds one entry per call the run is waiting on:
+    ``{tool_use_id, tool_name, tool_input, content, status}``. All go in one
+    message, as the harness expects for parallel calls. ``tools`` must again
+    include every pending inline function, or the harness rejects the resume.
+    ``allowed_tools``, the limits and the model override (with the guardrail
+    in ``additional_params``) apply per call, so each resume re-sends them as
+    the first leg did.
+
+    Sends the assistant toolUse turn followed by the user toolResult turn so
+    the Converse API sees a matching pair. Results go back as ``text``
+    blocks: the harness rejects ``json`` ones.
 
     Yields the same event format as invoke_harness_stream.
     """
@@ -482,32 +609,45 @@ def resume_harness_stream(
             {
                 "role": "assistant",
                 "content": [
-                    {
-                        "toolUse": {
-                            "toolUseId": tool_use_id,
-                            "name": tool_name,
-                            "input": tool_input,
-                        }
-                    }
+                    {"toolUse": {
+                        "toolUseId": r["tool_use_id"],
+                        "name": r["tool_name"],
+                        "input": r.get("tool_input") or {},
+                    }}
+                    for r in results
                 ],
             },
             {
                 "role": "user",
                 "content": [
-                    {
-                        "toolResult": {
-                            "toolUseId": tool_use_id,
-                            "content": [{"text": tool_result_content}],
-                            "status": tool_result_status,
-                        }
-                    }
+                    {"toolResult": {
+                        "toolUseId": r["tool_use_id"],
+                        "content": [{"text": r["content"]}],
+                        "status": r.get("status") or "success",
+                    }}
+                    for r in results
                 ],
             },
         ],
     }
 
+    if model_id:
+        params["model"] = _build_model_config(
+            provider, model_id,
+            litellm_api_key_arn=litellm_api_key_arn,
+            litellm_api_base=litellm_api_base,
+            additional_params=additional_params,
+        )
     if tools:
         params["tools"] = tools
+    if allowed_tools:
+        params["allowedTools"] = allowed_tools
+    if max_iterations is not None:
+        params["maxIterations"] = max_iterations
+    if timeout_seconds is not None:
+        params["timeoutSeconds"] = timeout_seconds
+    if max_tokens is not None:
+        params["maxTokens"] = max_tokens
     if actor_id:
         params["actorId"] = actor_id
 
@@ -525,73 +665,4 @@ def resume_harness_stream(
     if stream is None:
         return
 
-    total_input_tokens = 0
-    total_output_tokens = 0
-    current_tool_name_r: str | None = None
-    current_tool_use_id_r: str | None = None
-    current_tool_input_chunks_r: list[str] = []
-    stop_reason_r: str | None = None
-
-    for event in stream:
-        if "contentBlockStart" in event:
-            start = event["contentBlockStart"].get("start", {})
-            tool_use = start.get("toolUse")
-            if tool_use:
-                current_tool_name_r = tool_use.get("name")
-                current_tool_use_id_r = tool_use.get("toolUseId")
-                current_tool_input_chunks_r = []
-                if current_tool_name_r:
-                    yield {"type": "structured", "content": {"tool_use": {"name": current_tool_name_r}}}
-
-        elif "contentBlockDelta" in event:
-            delta = event["contentBlockDelta"].get("delta", {})
-            text = delta.get("text")
-            if text:
-                yield {"type": "text", "content": text}
-            tool_use_delta = delta.get("toolUse")
-            if tool_use_delta:
-                input_chunk = tool_use_delta.get("input", "")
-                if input_chunk:
-                    current_tool_input_chunks_r.append(input_chunk)
-
-        elif "contentBlockStop" in event:
-            current_tool_name_r = None
-
-        elif "messageStart" in event:
-            pass
-
-        elif "messageStop" in event:
-            stop_reason_r = event["messageStop"].get("stopReason")
-
-        elif "metadata" in event:
-            meta = event["metadata"]
-            usage = meta.get("usage", {})
-            total_input_tokens += usage.get("inputTokens", 0)
-            total_output_tokens += usage.get("outputTokens", 0)
-
-    if total_input_tokens > 0 or total_output_tokens > 0:
-        yield {
-            "type": "metadata",
-            "content": {
-                "input_tokens": total_input_tokens,
-                "output_tokens": total_output_tokens,
-                "total_tokens": total_input_tokens + total_output_tokens,
-            },
-        }
-
-    if stop_reason_r == "tool_use" and current_tool_use_id_r:
-        tool_input_str = "".join(current_tool_input_chunks_r)
-        tool_input: dict[str, Any] = {}
-        if tool_input_str:
-            try:
-                tool_input = json.loads(tool_input_str)
-            except (json.JSONDecodeError, TypeError):
-                pass
-        yield {
-            "type": "tool_use_stop",
-            "content": {
-                "tool_use_id": current_tool_use_id_r,
-                "tool_name": current_tool_name_r,
-                "tool_input": tool_input,
-            },
-        }
+    yield from _translate_stream(stream, guardrail_ref)

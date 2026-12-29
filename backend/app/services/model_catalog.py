@@ -231,6 +231,8 @@ def _build_bedrock_models(
                 "max_tokens": max_tokens,
                 "input_price_per_1k_tokens": round(input_price, 6),
                 "output_price_per_1k_tokens": round(output_price, 6),
+                "cache_read_price_per_1k_tokens": price_match.get("cache_read_price_per_1k_tokens"),
+                "cache_write_price_per_1k_tokens": price_match.get("cache_write_price_per_1k_tokens"),
                 "pricing_as_of": "live",
                 "pricing_source": "litellm",
                 "pricing_fetched_at": now_iso,
@@ -286,6 +288,7 @@ def _fetch_litellm_proxy_catalog(timeout: float = 5.0) -> dict[str, dict[str, An
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=timeout,
             follow_redirects=False,
+            https_for_public=True,
         )
         response.raise_for_status()
         raw = response.json()
@@ -338,6 +341,21 @@ def _fetch_litellm_catalog(timeout: float = 5.0) -> dict[str, dict[str, Any]] | 
     return raw
 
 
+def _cache_prices_per_1k(entry: dict[str, Any]) -> dict[str, float | None]:
+    """Prompt-cache read/write prices per 1k tokens from a LiteLLM pricing
+    entry, None where LiteLLM doesn't publish one (issue #94)."""
+    def _per_1k(key: str) -> float | None:
+        value = entry.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return round(value * 1000, 6)
+
+    return {
+        "cache_read_price_per_1k_tokens": _per_1k("cache_read_input_token_cost"),
+        "cache_write_price_per_1k_tokens": _per_1k("cache_creation_input_token_cost"),
+    }
+
+
 def _litellm_pricing_by_normalized_id(
     raw_catalog: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
@@ -355,6 +373,7 @@ def _litellm_pricing_by_normalized_id(
             "output_cost_per_token": output_cost,
             "max_tokens": entry.get("max_tokens"),
             "litellm_provider": entry.get("litellm_provider"),
+            **_cache_prices_per_1k(entry),
         }
     return pricing
 
@@ -426,6 +445,7 @@ def _build_litellm_models(raw_catalog: dict[str, dict[str, Any]]) -> list[dict[s
                 "max_tokens": max_tokens,
                 "input_price_per_1k_tokens": round((input_cost or 0) * 1000, 6),
                 "output_price_per_1k_tokens": round((output_cost or 0) * 1000, 6),
+                **_cache_prices_per_1k(entry),
                 "pricing_as_of": "live",
                 "pricing_source": "litellm",
                 "pricing_fetched_at": now_iso,
@@ -457,6 +477,8 @@ def _merge_models(
         if price_match and price_match.get("input_cost_per_token") is not None:
             entry["input_price_per_1k_tokens"] = price_match["input_cost_per_token"] * 1000
             entry["output_price_per_1k_tokens"] = (price_match.get("output_cost_per_token") or 0) * 1000
+            entry["cache_read_price_per_1k_tokens"] = price_match.get("cache_read_price_per_1k_tokens")
+            entry["cache_write_price_per_1k_tokens"] = price_match.get("cache_write_price_per_1k_tokens")
             if price_match.get("max_tokens"):
                 entry["max_tokens"] = price_match["max_tokens"]
             entry["pricing_source"] = "litellm"
@@ -604,3 +626,53 @@ def get_providers_merged() -> list[dict[str, Any]]:
     from app.routers.agents import SUPPORTED_PROVIDERS
 
     return SUPPORTED_PROVIDERS
+
+
+# Family groupings for non-Bedrock-style model ids (LiteLLM-routed models
+# that don't use Bedrock's "<lab>.<model>" naming convention). Checked as a
+# prefix match against the normalized id, in this order.
+_LITELLM_FAMILY_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("claude", "anthropic"),
+    ("gpt", "openai"),
+    ("o1", "openai"),
+    ("o3", "openai"),
+    ("gemini", "gemini"),
+    ("llama", "meta"),
+    ("mistral", "mistral"),
+    ("deepseek", "deepseek"),
+    ("qwen", "qwen"),
+)
+
+
+def get_model_family(model_id: str) -> str:
+    """Return a coarse model-family key for grouping usage limits (e.g.
+    "anthropic", "openai") given a raw model id in any shape Loom sees
+    them in — Bedrock's "anthropic.claude-..." or LiteLLM's flat "gpt-4o".
+
+    Deliberately coarser than the catalog's own "group"/"lab" concepts,
+    which distinguish *how* a model is routed (see _litellm_group's
+    Bedrock-vs-Router split) rather than which model family it belongs to.
+    A usage limit scoped to "any Claude model" should match a Claude model
+    whether it's invoked directly via Bedrock or proxied through LiteLLM —
+    so we normalize first and look only at the model name, never the
+    routing path.
+
+    Falls back to "other" rather than raising: an unrecognized model id
+    should still be limitable under a catch-all family, not break usage-
+    limit evaluation entirely.
+    """
+    normalized = _normalize_model_id(model_id)
+
+    # Bedrock-style ids carry an explicit lab prefix already — reuse the
+    # same mapping the catalog uses so the two concepts can't drift apart.
+    lab = _bedrock_lab(normalized)
+    if lab:
+        return lab
+
+    # LiteLLM-style flat ids have no dot prefix to split on, so fall back
+    # to matching known model-name prefixes instead.
+    for prefix, family in _LITELLM_FAMILY_PREFIXES:
+        if normalized.startswith(prefix):
+            return family
+
+    return "other"

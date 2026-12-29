@@ -1,7 +1,9 @@
 """Database setup and session management for Loom backend."""
 import logging
 import os
+import time
 from sqlalchemy import create_engine, event, inspect, text, DDL
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 from typing import Generator
@@ -59,6 +61,32 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+# Modified by cloudsnacks (FORK_PATCHES.md)
+_LOCK_NOT_AVAILABLE = "55P03"
+_ALTER_ATTEMPTS = 60
+
+
+def _alter_postgres(eng, statement: str) -> None:
+    """Run an ALTER TABLE that never waits long for its lock.
+
+    While it waits, everything that reads the table queues behind it. In a version of Loom that still
+    serves beside this one, that stops the event loop, and with it the open transaction the lock waits
+    for: neither ends, and Postgres can't see why. Giving up after a second lets the queue go on.
+    """
+    for attempt in range(1, _ALTER_ATTEMPTS + 1):
+        try:
+            with eng.begin() as conn:
+                conn.execute(text("SET LOCAL lock_timeout = '1s'"))
+                conn.execute(DDL(statement))
+            return
+        except OperationalError as e:
+            state = getattr(e.orig, "sqlstate", None) or getattr(e.orig, "pgcode", None)
+            if state != _LOCK_NOT_AVAILABLE or attempt == _ALTER_ATTEMPTS:
+                raise
+            logger.info("Table is in use, trying again: %s", statement)
+            time.sleep(0.5)
+
+
 def _migrate_add_columns(eng) -> None:
     """Add missing columns to existing tables.
 
@@ -67,6 +95,9 @@ def _migrate_add_columns(eng) -> None:
     for any columns that are defined in the ORM but absent from the DB.
     """
     insp = inspect(eng)
+
+    # Added model_id in migrations to update actual schema  to prevent errors/crashes  due to schema mismatch in case of old users
+    
     migrations: list[tuple[str, str, str]] = [
         ("invocations", "prompt_text", "TEXT"),
         ("invocations", "thinking_text", "TEXT"),
@@ -104,8 +135,14 @@ def _migrate_add_columns(eng) -> None:
         ("invocations", "cost_source", "VARCHAR"),
         ("invocations", "request_id", "VARCHAR"),
         ("invocations", "model_id", "VARCHAR"),
+        ("invocations", "cache_read_input_tokens", "INTEGER"),
+        ("invocations", "cache_write_input_tokens", "INTEGER"),
+        ("invocations", "model_calls", "INTEGER"),
+        ("invocations", "usage_source", "VARCHAR"),
+        ("invocations", "model_family", "VARCHAR"),
         ("invocation_sessions", "user_id", "VARCHAR"),
         ("invocation_sessions", "hidden_at", "DATETIME"),
+        ("invocation_sessions", "groups", "VARCHAR"),
         ("agents", "description", "TEXT"),
         ("mcp_servers", "registry_record_id", "VARCHAR"),
         ("mcp_servers", "registry_status", "VARCHAR"),
@@ -148,6 +185,11 @@ def _migrate_add_columns(eng) -> None:
         ("mcp_servers", "oauth2_audience", "VARCHAR"),
         ("managed_roles", "role_type", "VARCHAR DEFAULT 'agent'"),
         ("agents", "code_interpreter_id", "VARCHAR"),
+        ("agents", "browser_id", "VARCHAR"),
+        ("invocation_sessions", "pending_tool_calls", "TEXT"),
+        # Throttle tier (issue #154); NULL for warn and block limits.
+        ("usage_limits", "max_calls", "INTEGER"),
+        ("usage_limits", "per", "VARCHAR"),
         ("agents", "vpc_subnet_ids", "TEXT"),
         ("agents", "vpc_security_group_ids", "TEXT"),
         ("agents", "vpc_config_id", "INTEGER"),
@@ -187,8 +229,7 @@ def _migrate_add_columns(eng) -> None:
                 elif pg_type == "REAL":
                     pg_type = "DOUBLE PRECISION"
                 logger.info("Migrating: ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s", table, column, pg_type)
-                with eng.begin() as conn:
-                    conn.execute(DDL(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {pg_type}"))
+                _alter_postgres(eng, f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {pg_type}")
             else:
                 logger.info("Migrating: ALTER TABLE %s ADD COLUMN %s %s", table, column, col_type)
                 with eng.begin() as conn:

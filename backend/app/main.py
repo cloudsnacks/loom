@@ -22,7 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.db import init_db
 from app.plugins import load_router_plugins
-from app.routers import a2a, admin, agents, backends, approvals, auth, costs, credentials, evaluations, identity_providers, integrations, invocations, logs, mcp, memories, registry, security, settings, traces
+from app.routers import a2a, admin, agents, backends, approvals, auth, costs, credentials, evaluations, identity_providers, integrations, invocations, logs, mcp, memories, registry, security, settings, traces, usage_limits
 
 # Configure logging
 LOG_LEVEL = os.getenv("LOG_LEVEL", "info").upper()
@@ -94,7 +94,7 @@ _API_DOCS = os.getenv("LOOM_API_DOCS", "").strip().lower() in ("1", "true", "yes
 app = FastAPI(
     title="Loom Backend API",
     description="Backend API for the Loom agent platform",
-    version="1.10.5",
+    version="1.11.0",
     lifespan=lifespan,
     docs_url="/api/docs" if _API_DOCS else None,
     redoc_url="/api/redoc" if _API_DOCS else None,
@@ -139,6 +139,7 @@ app.include_router(registry_events.router)
 app.include_router(security.router)
 app.include_router(settings.router)
 app.include_router(traces.router)
+app.include_router(usage_limits.router)
 load_router_plugins(app)  # Modified by cloudsnacks (FORK_PATCHES.md)
 
 
@@ -147,7 +148,7 @@ async def root() -> dict:
     """Root endpoint - health check."""
     return {
         "service": "Loom Backend API",
-        "version": "1.10.5",
+        "version": "1.11.0",
         "status": "running"
     }
 

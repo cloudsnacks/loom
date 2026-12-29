@@ -13,8 +13,9 @@ from sqlalchemy.orm import Session
 
 from app.backends import backend_for, get_registry
 from app.backends.registry import offered_first
+from app.backends.usage import usage_in_use
 from app.db import get_db
-from app.dependencies.auth import UserInfo, require_scopes
+from app.dependencies.auth import UserInfo, get_current_user, require_scopes
 from app.routers.utils import get_agent_or_404
 
 router = APIRouter(tags=["backends"])
@@ -70,6 +71,16 @@ def list_backends(user: UserInfo = Depends(require_scopes("agent:read"))) -> lis
         )
         for b in get_registry().all()
     ]
+
+
+class UsageInfo(BaseModel):
+    in_use: bool
+
+
+@router.get("/api/backends/usage", response_model=UsageInfo)
+def get_usage_in_use(user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)) -> UsageInfo:
+    """Whether the frontend shows usage limits, the cost breakdown and "My usage"."""
+    return UsageInfo(in_use=usage_in_use(db))
 
 
 @router.get("/api/agents/{agent_id}/backend", response_model=AgentBackendInfo)

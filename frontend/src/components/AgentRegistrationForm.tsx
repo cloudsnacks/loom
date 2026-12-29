@@ -39,8 +39,22 @@ import {
   preferredMode,
   validateGuardrailChoice,
 } from "@/lib/guardrails";
-import type { GuardrailConfig, GuardrailMode, GuardrailSelection, GuardrailStreamProcessingMode, AgentDeployRequest, AgentHarnessDeployRequest, ModelOption, Provider, ManagedRole, AuthorizerConfigResponse, TagProfile, McpServer, A2aAgent, MemoryResponse, RegistryRecord, VpcConfig, VpcConfigDetail } from "@/api/types";
+import type { BrowserNetworkMode, GuardrailConfig, GuardrailMode, GuardrailSelection, GuardrailStreamProcessingMode, AgentDeployRequest, AgentHarnessDeployRequest, PromptCacheTtl, ModelOption, Provider, ManagedRole, AuthorizerConfigResponse, TagProfile, McpServer, A2aAgent, MemoryResponse, RegistryRecord, VpcConfig, VpcConfigDetail } from "@/api/types";
 import { groupModels } from "@/lib/models";
+import { parseManifestBrowser } from "@/lib/browser";
+import {
+  DEFAULT_MAX_ITERATIONS,
+  DEFAULT_TIMEOUT_SECONDS,
+  EMPTY_RUN_LIMIT_INPUTS,
+  allowedToolsError,
+  buildRunLimits,
+  defaultLimitPlaceholder,
+  parseAllowedTools,
+  runLimitInputsFromManifest,
+  runLimitsError,
+  runLimitsSummary,
+  type RunLimitInputs,
+} from "@/lib/runLimits";
 import { toast } from "sonner";
 
 function humanizeSeconds(value: string): string {
@@ -63,19 +77,6 @@ function chipLabel(displayName: string): string {
 
 function estimateTokens(text: string): number {
   return Math.round(text.length / 4);
-}
-
-// Mirrors backend/app/services/deployment.py's MAX_SYSTEM_PROMPT_BYTES — a
-// custom-deploy agent's system prompt shares AgentCore Runtime V2's 1536-byte
-// total environmentVariables budget with fixed OTEL/workload-identity vars
-// and the AGENT_CONFIG_JSON skeleton, so it's capped well below 1536 itself.
-// Only applies to deploymentType === "custom" (CreateAgentRuntime) — managed/
-// harness agents pass their system prompt via CreateHarness's dedicated
-// systemPrompt field instead and aren't subject to this limit.
-const MAX_SYSTEM_PROMPT_BYTES = 500;
-
-function utf8ByteLength(text: string): number {
-  return new TextEncoder().encode(text).length;
 }
 
 function truncateMiddle(value: string, keep = 8): string {
@@ -257,6 +258,21 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
   const [codeInterpreterRegion, setCodeInterpreterRegion] = useState("us-east-1");
   const [codeInterpreterNetworkMode, setCodeInterpreterNetworkMode] = useState("SANDBOX");
   const [codeInterpreterRoleId, setCodeInterpreterRoleId] = useState<string>("");
+  const [browserEnabled, setBrowserEnabled] = useState(false);
+  const [browserNetworkMode, setBrowserNetworkMode] = useState<BrowserNetworkMode>("PUBLIC");
+  const applyBrowser = (value: unknown) => {
+    const browser = parseManifestBrowser(value);
+    setBrowserEnabled(browser.enabled);
+    setBrowserNetworkMode(browser.networkMode);
+  };
+  const [promptCacheEnabled, setPromptCacheEnabled] = useState(false);
+  const [promptCacheTtl, setPromptCacheTtl] = useState<PromptCacheTtl>("5m");
+  // Applies a manifest's `prompt_cache` block (export/import and edit prefill).
+  const applyPromptCache = (block: unknown) => {
+    const cache = block && typeof block === "object" ? (block as Record<string, unknown>) : null;
+    setPromptCacheEnabled(!!cache?.enabled);
+    setPromptCacheTtl(cache?.ttl === "1h" ? "1h" : "5m");
+  };
   const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [a2aAgents, setA2aAgents] = useState<A2aAgent[]>([]);
   const [memories, setMemories] = useState<MemoryResponse[]>([]);
@@ -267,8 +283,25 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
   const [tagProfiles, setTagProfiles] = useState<TagProfile[]>([]);
   const [selectedTagProfileId, setSelectedTagProfileId] = useState<string | undefined>(undefined);
 
+  // Per-run ceilings (issue #97); blank = Loom's default.
+  const [runLimitInputs, setRunLimitInputs] = useState<RunLimitInputs>(EMPTY_RUN_LIMIT_INPUTS);
+  const setRunLimit = (key: keyof RunLimitInputs, value: string) => setRunLimitInputs((cur) => ({ ...cur, [key]: value }));
+  // Managed agents: allowedTools, comma- or line-separated; blank = every tool.
+  const [allowedToolsText, setAllowedToolsText] = useState("");
+  // Managed agents: callers may add their own inline functions (issue #97).
+  const [callerToolsEnabled, setCallerToolsEnabled] = useState(false);
+  // Applies a manifest's `run_limits` / `allowed_tools` (export/import and edit prefill).
+  const applyRunLimits = (parsed: Record<string, unknown>) => {
+    setRunLimitInputs(runLimitInputsFromManifest(parsed));
+    // user_confirmation is added back automatically while human confirmation is on.
+    const tools = Array.isArray(parsed.allowed_tools)
+      ? parsed.allowed_tools.filter((t): t is string => typeof t === "string" && t !== "user_confirmation")
+      : [];
+    setAllowedToolsText(tools.join(", "));
+    setCallerToolsEnabled(parsed.caller_tools_enabled === true);
+  };
+
   // Harness-specific state
-  const [harnessMaxIterations, setHarnessMaxIterations] = useState("");
   const [harnessMaxTokens, setHarnessMaxTokens] = useState("");
   const [enableHumanConfirmation, setEnableHumanConfirmation] = useState(false);
   const [confirmationPolicy, setConfirmationPolicy] = useState("Ask the user to confirm before performing any destructive, irreversible, or high-impact action. Always call this tool before deleting data, modifying production resources, or executing financial transactions.");
@@ -438,10 +471,12 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
           setCodeInterpreterEnabled(!!parsed.code_interpreter);
         }
       }
-      if (parsed.max_iterations != null) setHarnessMaxIterations(String(parsed.max_iterations));
+      if (parsed.browser != null) applyBrowser(parsed.browser);
+      applyRunLimits(parsed);
       if (parsed.max_tokens != null) setHarnessMaxTokens(String(parsed.max_tokens));
       if (parsed.human_confirmation != null) setEnableHumanConfirmation(!!parsed.human_confirmation);
       if (parsed.confirmation_policy != null) setConfirmationPolicy(parsed.confirmation_policy as string);
+      applyPromptCache(parsed.prompt_cache);
     }).catch(() => {});
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exportAgentId, models.length, dataLoaded]);
@@ -579,18 +614,25 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
     validateLifecycle("max", value);
   };
 
-  const hasValidationErrors = nameError !== "" || idleTimeoutError !== "" || maxLifetimeError !== "";
-  // Only custom-deploy agents share AgentCore Runtime V2's environmentVariables
-  // budget for their system prompt — managed/harness agents pass it via
-  // CreateHarness's dedicated systemPrompt field and aren't capped by this.
-  const systemPromptBytes = utf8ByteLength(systemPrompt);
-  const systemPromptTooLarge = deploymentType === "custom" && systemPromptBytes > MAX_SYSTEM_PROMPT_BYTES;
+  const runLimitsProblem = runLimitsError(runLimitInputs);
+  const runLimitsRequest = buildRunLimits(runLimitInputs);
+  const allowedToolsList = parseAllowedTools(allowedToolsText);
+  const allowedToolsProblem = deploymentType === "managed" ? allowedToolsError(allowedToolsList) : null;
+  const hasValidationErrors = nameError !== "" || idleTimeoutError !== "" || maxLifetimeError !== ""
+    || runLimitsProblem !== null || allowedToolsProblem !== null;
   // loom:group is what authorization is keyed on, so the API refuses a create
   // without it — block the deploy rather than surface a 400.
   const missingGroupTag = !tagValues["loom:group"];
 
   // Guardrail support matrix + validation (mirrors the backend's 422 rules).
   const guardrailAvail = guardrailAvailability(deploymentType, selectedProvider);
+  // Prompt caching is placed by the custom agents' Bedrock model clients (issue #94).
+  const promptCacheAvailable = deploymentType === "custom" && selectedProvider === "bedrock";
+  // Managed agents on Bedrock: the AgentCore harness caches by itself (issue #94).
+  const promptCacheAutomatic = deploymentType === "managed" && selectedProvider === "bedrock";
+  const promptCacheRequest = promptCacheAvailable && promptCacheEnabled
+    ? { enabled: true, ttl: promptCacheTtl }
+    : null;
   const guardrailDefaultLocked = !!guardrailDefault?.enabled && !!guardrailDefault.locked;
   const guardrailOptions = guardrailSelectionOptions(guardrailDefault, guardrailSelection);
   const guardrailError = validateGuardrailChoice(guardrailSelection, guardrailConfig, guardrailAvail, guardrailDefault);
@@ -722,10 +764,12 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
           setCodeInterpreterEnabled(!!parsed.code_interpreter);
         }
       }
-      if (parsed.max_iterations != null) setHarnessMaxIterations(String(parsed.max_iterations));
+      if (parsed.browser != null) applyBrowser(parsed.browser);
+      applyRunLimits(parsed);
       if (parsed.max_tokens != null) setHarnessMaxTokens(String(parsed.max_tokens));
       if (parsed.human_confirmation != null) setEnableHumanConfirmation(!!parsed.human_confirmation);
       if (parsed.confirmation_policy != null) setConfirmationPolicy(parsed.confirmation_policy);
+      applyPromptCache(parsed.prompt_cache);
       return null;
     } catch {
       return "Invalid JSON. Please check the format and try again.";
@@ -753,8 +797,9 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
   // (jumping directly to a step) stays unrestricted — steps show state, not gates.
   const stepValid = (i: number): boolean => {
     switch (i) {
-      case 1: return !!name.trim() && !nameError && !!modelId && !systemPromptTooLarge && !guardrailError;
+      case 1: return !!name.trim() && !nameError && !!modelId && !guardrailError;
       case 2: return !!selectedRoleId;
+      case 3: return !runLimitsProblem && !allowedToolsProblem;
       case 4: return !idleTimeoutError && !maxLifetimeError;
       default: return true;
     }
@@ -825,8 +870,11 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
       const auth = authConfigs.find((c) => c.id.toString() === selectedAuthConfigId);
       if (auth) result.authorizer = auth.name;
     }
+    if (promptCacheRequest) result.prompt_cache = promptCacheRequest;
+    if (runLimitsRequest) result.run_limits = runLimitsRequest;
     if (deploymentType === "managed") {
-      if (harnessMaxIterations) result.max_iterations = parseInt(harnessMaxIterations, 10);
+      if (allowedToolsList) result.allowed_tools = allowedToolsList;
+      if (callerToolsEnabled) result.caller_tools_enabled = true;
       if (harnessMaxTokens) result.max_tokens = parseInt(harnessMaxTokens, 10);
       if (enableHumanConfirmation) {
         result.human_confirmation = true;
@@ -869,6 +917,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
       }
       result.code_interpreter = ciObj;
     }
+    if (browserEnabled) result.browser = { enabled: true, network_mode: browserNetworkMode };
     const manifestGuardrail = guardrailToManifest(guardrailSelection, guardrailConfig);
     if (manifestGuardrail) result.guardrail = manifestGuardrail;
     return JSON.stringify(result, null, 2);
@@ -899,6 +948,11 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
     setCodeInterpreterRegion("us-east-1");
     setCodeInterpreterNetworkMode("SANDBOX");
     setCodeInterpreterRoleId("");
+    setPromptCacheEnabled(false);
+    setPromptCacheTtl("5m");
+    setRunLimitInputs(EMPTY_RUN_LIMIT_INPUTS);
+    setAllowedToolsText("");
+    setCallerToolsEnabled(false);
     guardrailSelectionTouched.current = false;
     setGuardrailSelection(initialGuardrailSelection(guardrailDefault) ?? "default");
     setGuardrailConfig(emptyGuardrailConfig());
@@ -950,12 +1004,17 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
         tags: Object.fromEntries(
           Object.entries(tagValues).filter(([, v]) => v.trim() !== "")
         ),
-        harness_max_iterations: harnessMaxIterations ? parseInt(harnessMaxIterations, 10) : null,
+        harness_max_iterations: null,
+        run_limits: runLimitsRequest ?? null,
+        allowed_tools: allowedToolsList,
+        caller_tools_enabled: callerToolsEnabled,
         harness_max_tokens: harnessMaxTokens ? parseInt(harnessMaxTokens, 10) : null,
         code_interpreter_enabled: codeInterpreterEnabled,
         code_interpreter_region: codeInterpreterRegion,
         code_interpreter_network_mode: codeInterpreterNetworkMode,
         code_interpreter_role_id: codeInterpreterRoleId ? parseInt(codeInterpreterRoleId) : null,
+        browser_enabled: browserEnabled,
+        browser_network_mode: browserNetworkMode,
         harness_tools: enableHumanConfirmation ? [{
           name: "user_confirmation",
           type: "inline_function",
@@ -979,7 +1038,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
       if (harnessGuardrail) request.guardrail = harnessGuardrail;
       await onDeployHarness(request);
     } else {
-      if (!name.trim() || !modelId || !selectedRoleId || !onDeploy || hasValidationErrors || systemPromptTooLarge || missingGroupTag || guardrailError) return;
+      if (!name.trim() || !modelId || !selectedRoleId || !onDeploy || hasValidationErrors || missingGroupTag || guardrailError) return;
 
       // Resolve managed role to role_arn
       const roleArn = selectedRole?.role_arn ?? null;
@@ -1026,12 +1085,18 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
         code_interpreter_region: codeInterpreterRegion,
         code_interpreter_network_mode: codeInterpreterNetworkMode,
         code_interpreter_role_id: codeInterpreterRoleId ? parseInt(codeInterpreterRoleId) : null,
+        browser_enabled: browserEnabled,
+        browser_network_mode: browserNetworkMode,
         tags: Object.fromEntries(
           Object.entries(tagValues).filter(([, v]) => v.trim() !== "")
         ),
       };
       const deployGuardrail = buildGuardrailRequest(guardrailSelection, guardrailConfig, guardrailAvail, guardrailDefault);
       if (deployGuardrail) request.guardrail = deployGuardrail;
+      if (promptCacheRequest) request.prompt_cache = promptCacheRequest;
+      // Always sent: on a redeploy an omitted field keeps the stored limits, and
+      // blank inputs here mean Loom's defaults.
+      request.run_limits = runLimitsRequest ?? null;
       await onDeploy(request);
       setSelectedAllowedModelIds([]);
       resetFormFields();
@@ -1102,7 +1167,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                 onApply={applyManifestJson}
                 label="View / Paste JSON"
                 onExport={buildManifestJson}
-                placeholder='{"deployment_type": "custom|managed", "name": "...", "system_prompt": "...", "model": "...", "role": "...", "mcp_servers": ["..."], "a2a_agents": ["..."], "memories": ["..."], "code_interpreter": {"enabled": true, "region": "us-east-1", "network_mode": "SANDBOX", "role": "..."}}'
+                placeholder='{"deployment_type": "custom|managed", "name": "...", "system_prompt": "...", "model": "...", "role": "...", "mcp_servers": ["..."], "a2a_agents": ["..."], "memories": ["..."], "code_interpreter": {"enabled": true, "region": "us-east-1", "network_mode": "SANDBOX", "role": "..."}, "browser": {"enabled": true, "network_mode": "PUBLIC"}}'
               />
 
               {/* R2/R3/R4: step rail + current step's fields, or the shared review step (R7). */}
@@ -1282,22 +1347,11 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                   <label className="text-sm font-medium">System prompt</label>
                   <div className="ml-auto flex items-center gap-3 font-mono text-[10.5px] text-muted-foreground">
                     <span>{systemPrompt.length} chars · ~{estimateTokens(systemPrompt)} tokens</span>
-                    {deploymentType === "custom" && (
-                      <span className={systemPromptTooLarge ? "text-destructive font-medium" : ""}>
-                        {systemPromptBytes} / {MAX_SYSTEM_PROMPT_BYTES} bytes
-                      </span>
-                    )}
                     <button type="button" onClick={() => setSystemPromptExpanded(!systemPromptExpanded)} className="text-primary hover:underline">
                       {systemPromptExpanded ? "collapse" : "expand"}
                     </button>
                   </div>
                 </div>
-                {systemPromptTooLarge && (
-                  <p className="text-xs text-destructive">
-                    System prompt is too large ({systemPromptBytes} bytes, limit {MAX_SYSTEM_PROMPT_BYTES}). AgentCore Runtime V2
-                    caps the total environment variable payload at 1536 bytes, shared with fixed config and integrations — shorten the prompt to deploy.
-                  </p>
-                )}
                 <div className={`flex rounded-md border bg-muted/30 ${systemPromptExpanded ? "h-[28rem]" : "h-56"}`}>
                   <div
                     ref={promptGutterRef}
@@ -1475,13 +1529,10 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                   <h4 className="text-sm font-medium">Managed agent parameters</h4>
                   <div className="grid grid-cols-2 gap-3">
                     <div className="space-y-1">
-                      <label className="text-xs text-muted-foreground">Max Iterations</label>
-                      <Input type="number" placeholder="Defaults to 75" value={harnessMaxIterations} onChange={(e) => setHarnessMaxIterations(e.target.value)} min={1} />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-xs text-muted-foreground">Max Tokens</label>
+                      <label className="text-xs text-muted-foreground">Max tokens per model call</label>
                       <Input type="number" placeholder="Model default" value={harnessMaxTokens} onChange={(e) => setHarnessMaxTokens(e.target.value)} min={1} />
                     </div>
+                    <p className="self-end text-[11px] text-muted-foreground">Iteration, time and output-token limits for a whole run are under Tools &amp; memory &rarr; Run limits.</p>
                   </div>
                   <div className="space-y-2">
                     <div className="flex items-center gap-2">
@@ -1975,6 +2026,138 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                 )}
               </section>
 
+              <section className="rounded-md border px-3 py-2.5 space-y-2.5">
+                <div className="flex items-center gap-3">
+                  <span className="space-y-0.5">
+                    <span className="block text-sm font-medium">Browser</span>
+                    <span className="block text-[11.5px] text-muted-foreground">
+                      A remote AgentCore browser the agent can open web pages in. Pages can contain instructions aimed at the agent, so turn this on only for agents that need the web.
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Browser"
+                    aria-pressed={browserEnabled}
+                    onClick={() => setBrowserEnabled(!browserEnabled)}
+                    className={`ml-auto flex h-[17px] w-[30px] shrink-0 items-center rounded-full px-0.5 transition-colors ${browserEnabled ? "justify-end bg-primary" : "justify-start bg-muted"}`}
+                  >
+                    <span className="h-3.5 w-3.5 rounded-full bg-white shadow" />
+                  </button>
+                </div>
+                {browserEnabled && (
+                  <div className="grid grid-cols-3 gap-2 border-t pt-2.5">
+                    <Select value={browserNetworkMode} onValueChange={(v) => setBrowserNetworkMode(v as BrowserNetworkMode)}>
+                      <SelectTrigger className="text-sm"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="PUBLIC">Public internet</SelectItem>
+                        <SelectItem value="VPC" disabled={networkMode !== "VPC"}>
+                          {networkMode === "VPC" ? "Agent's VPC" : "Agent's VPC (deploy the agent in a VPC)"}
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <span className="col-span-2 self-center text-[11.5px] text-muted-foreground">
+                      {browserNetworkMode === "VPC"
+                        ? "Reaches what the agent's subnets can reach, including internal endpoints."
+                        : "Reaches the public internet only."}
+                    </span>
+                  </div>
+                )}
+              </section>
+
+              {promptCacheAvailable && (
+                <section className="rounded-md border px-3 py-2.5 space-y-2.5">
+                  <div className="flex items-center gap-3">
+                    <span className="space-y-0.5">
+                      <span className="block text-sm font-medium">Prompt caching</span>
+                      <span className="block text-[11.5px] text-muted-foreground">Caches the system prompt, tools and conversation so repeat model calls read them at the cache price. Claude models only.</span>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Prompt caching"
+                      aria-pressed={promptCacheEnabled}
+                      onClick={() => setPromptCacheEnabled(!promptCacheEnabled)}
+                      className={`ml-auto flex h-[17px] w-[30px] shrink-0 items-center rounded-full px-0.5 transition-colors ${promptCacheEnabled ? "justify-end bg-primary" : "justify-start bg-muted"}`}
+                    >
+                      <span className="h-3.5 w-3.5 rounded-full bg-white shadow" />
+                    </button>
+                  </div>
+                  {promptCacheEnabled && (
+                    <div className="grid grid-cols-3 gap-2 border-t pt-2.5">
+                      <Select value={promptCacheTtl} onValueChange={(v) => setPromptCacheTtl(v === "1h" ? "1h" : "5m")}>
+                        <SelectTrigger className="text-sm"><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="5m">5 minutes</SelectItem>
+                          <SelectItem value="1h">1 hour</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <span className="col-span-2 self-center text-[11.5px] text-muted-foreground">Cache lifetime. 1 hour needs a model that supports it and costs more to write.</span>
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {promptCacheAutomatic && (
+                <section className="rounded-md border px-3 py-2.5">
+                  <div className="flex items-center gap-3">
+                    <span className="space-y-0.5">
+                      <span className="block text-sm font-medium">Prompt caching</span>
+                      <span className="block text-[11.5px] text-muted-foreground">AgentCore caches the system prompt, tools and conversation for managed agents, so repeat model calls read them at the cache price. There&apos;s nothing to turn on.</span>
+                    </span>
+                    <span className="ml-auto shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">automatic</span>
+                  </div>
+                </section>
+              )}
+
+              <section className="rounded-md border px-3 py-2.5 space-y-2.5">
+                <span className="space-y-0.5">
+                  <span className="block text-sm font-medium">Run limits</span>
+                  <span className="block text-[11.5px] text-muted-foreground">Ceilings for each invocation. A caller can lower them for one run but never raise them. Blank uses Loom&apos;s default.</span>
+                </span>
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="space-y-1">
+                    <label htmlFor="run-limit-iterations" className="text-xs text-muted-foreground">Max iterations</label>
+                    <Input id="run-limit-iterations" inputMode="numeric" placeholder={defaultLimitPlaceholder(defaults.run_limits?.max_iterations, DEFAULT_MAX_ITERATIONS)} value={runLimitInputs.maxIterations} onChange={(e) => setRunLimit("maxIterations", e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="run-limit-timeout" className="text-xs text-muted-foreground">Timeout (seconds)</label>
+                    <Input id="run-limit-timeout" inputMode="numeric" placeholder={defaultLimitPlaceholder(defaults.run_limits?.timeout_seconds, DEFAULT_TIMEOUT_SECONDS)} value={runLimitInputs.timeoutSeconds} onChange={(e) => setRunLimit("timeoutSeconds", e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="run-limit-output" className="text-xs text-muted-foreground">Max output tokens</label>
+                    <Input id="run-limit-output" inputMode="numeric" placeholder={defaultLimitPlaceholder(defaults.run_limits?.max_output_tokens, null)} value={runLimitInputs.maxOutputTokens} onChange={(e) => setRunLimit("maxOutputTokens", e.target.value)} />
+                  </div>
+                </div>
+                <p className="text-[11px] text-muted-foreground">Iterations are model calls. Output tokens count across every model call in the run. Limits are checked between model calls, so a run can go slightly past one.</p>
+                {runLimitsProblem && <p className="text-[11px] text-destructive">{runLimitsProblem}</p>}
+                {deploymentType === "managed" && (
+                  <div className="space-y-1 border-t pt-2.5">
+                    <label htmlFor="allowed-tools" className="text-xs text-muted-foreground">Allowed tools</label>
+                    <Input id="allowed-tools" placeholder="All tools" value={allowedToolsText} onChange={(e) => setAllowedToolsText(e.target.value)} className="font-mono text-xs" />
+                    <p className="text-[11px] text-muted-foreground">Comma-separated: <span className="font-mono">@builtin</span> (shell, files), <span className="font-mono">@&lt;mcp server&gt;</span>, <span className="font-mono">@&lt;server&gt;/&lt;tool&gt;</span> or a tool name. Human confirmation stays allowed when it&apos;s on.</p>
+                    {allowedToolsProblem && <p className="text-[11px] text-destructive">{allowedToolsProblem}</p>}
+                  </div>
+                )}
+                {deploymentType === "managed" && (
+                  <div className="flex items-center gap-3 border-t pt-2.5">
+                    <span className="space-y-0.5">
+                      <span className="block text-xs font-medium">Caller-defined tools</span>
+                      <span className="block text-[11px] text-muted-foreground">
+                        Lets the application calling this agent add its own tools to a run and answer them itself. A tool&apos;s description can steer the model, so turn this on only for callers you trust.
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Caller-defined tools"
+                      aria-pressed={callerToolsEnabled}
+                      onClick={() => setCallerToolsEnabled(!callerToolsEnabled)}
+                      className={`ml-auto flex h-[17px] w-[30px] shrink-0 items-center rounded-full px-0.5 transition-colors ${callerToolsEnabled ? "justify-end bg-primary" : "justify-start bg-muted"}`}
+                    >
+                      <span className="h-3.5 w-3.5 rounded-full bg-white shadow" />
+                    </button>
+                  </div>
+                )}
+              </section>
+
               <section className="space-y-2">
                 <div className="flex items-center gap-2">
                   <h4 className="text-sm font-medium">Memory</h4>
@@ -2147,11 +2330,6 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                               })}
                             </div>
                           )}
-                          {systemPromptTooLarge && (
-                            <p className="text-[11.5px] text-destructive">
-                              System prompt is too large ({systemPromptBytes} / {MAX_SYSTEM_PROMPT_BYTES} bytes) — shorten it to deploy.
-                            </p>
-                          )}
                         </div>
                         <button type="button" onClick={() => setStep(1)} className="text-right text-xs text-primary hover:underline">Edit</button>
                       </div>
@@ -2195,6 +2373,22 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                           {" · "}{selectedSkillIds.length > 0 ? `${selectedSkillIds.length} skill${selectedSkillIds.length === 1 ? "" : "s"}` : "no skills"}
                           {" · "}{totalConnectedTools > 0 ? `${totalConnectedTools} tool${totalConnectedTools === 1 ? "" : "s"}` : "no tools"}
                           {" · "}CI {codeInterpreterEnabled ? "on" : "off"}
+                          {" · "}browser {browserEnabled ? browserNetworkMode.toLowerCase() : "off"}
+                          {promptCacheAvailable && <>{" · "}cache {promptCacheRequest ? promptCacheRequest.ttl : "off"}</>}
+                          {promptCacheAutomatic && <>{" · "}cache auto</>}
+                        </div>
+                        <button type="button" onClick={() => setStep(3)} className="text-right text-xs text-primary hover:underline">Edit</button>
+                      </div>
+
+                      <div className="grid grid-cols-[130px_minmax(0,1fr)_40px] items-baseline gap-3 px-4 py-3">
+                        <div className="text-sm font-semibold">Run limits</div>
+                        <div className="truncate font-mono text-[11.5px]">
+                          {runLimitsSummary({
+                            max_iterations: runLimitsRequest?.max_iterations ?? (defaults.run_limits ? defaults.run_limits.max_iterations : DEFAULT_MAX_ITERATIONS),
+                            timeout_seconds: runLimitsRequest?.timeout_seconds ?? (defaults.run_limits ? defaults.run_limits.timeout_seconds : DEFAULT_TIMEOUT_SECONDS),
+                            max_output_tokens: runLimitsRequest?.max_output_tokens ?? defaults.run_limits?.max_output_tokens ?? null,
+                          })}
+                          {deploymentType === "managed" && <>{" · "}{allowedToolsList ? `tools ${allowedToolsList.join(", ")}` : "all tools"}{" · "}caller tools {callerToolsEnabled ? "on" : "off"}</>}
                         </div>
                         <button type="button" onClick={() => setStep(3)} className="text-right text-xs text-primary hover:underline">Edit</button>
                       </div>
@@ -2230,7 +2424,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                           type="submit"
                           size="sm"
                           className="flex-1"
-                          disabled={isLoading || !name.trim() || !modelId || !selectedRoleId || (deploymentType === "custom" ? !onDeploy : !onDeployHarness) || hasValidationErrors || systemPromptTooLarge || missingGroupTag || !!guardrailError}
+                          disabled={isLoading || !name.trim() || !modelId || !selectedRoleId || (deploymentType === "custom" ? !onDeploy : !onDeployHarness) || hasValidationErrors || missingGroupTag || !!guardrailError}
                         >
                           {isLoading ? "Deploying..." : (exportAgentId ? "Update agent" : (deploymentType === "managed" ? "Deploy harness" : "Deploy agent"))}
                         </Button>

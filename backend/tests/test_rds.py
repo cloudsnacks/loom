@@ -1,3 +1,4 @@
+# Modified by cloudsnacks (FORK_PATCHES.md): a column is added with a lock timeout.
 """
 Unit tests for PostgreSQL/RDS database support (issue #52).
 
@@ -177,6 +178,8 @@ class TestMigrateAddColumns(unittest.TestCase):
 
         # Every executed SQL should use IF NOT EXISTS
         for sql in executed_sql:
+            if "lock_timeout" in sql:
+                continue
             self.assertIn("IF NOT EXISTS", sql,
                           f"PostgreSQL should use IF NOT EXISTS: {sql}")
 

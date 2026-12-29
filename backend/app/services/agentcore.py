@@ -11,6 +11,8 @@ import json
 import logging
 from typing import Any, AsyncGenerator, Generator
 
+from app.services.redaction import caller_error_detail
+
 logger = logging.getLogger(__name__)
 
 
@@ -92,6 +94,7 @@ def invoke_agent(
     elicitation_response: dict[str, Any] | None = None,
     user_access_token: str | None = None,
     guardrail: dict[str, str] | None = None,
+    run_limits: dict[str, int | None] | None = None,
 ) -> Generator[dict[str, Any], None, None]:
     """
     Invoke an AgentCore Runtime agent and stream the response.
@@ -142,6 +145,10 @@ def invoke_agent(
             "guardrail_id": guardrail.get("guardrail_id", ""),
             "guardrail_version": guardrail.get("guardrail_version", "DRAFT"),
         }
+    if run_limits:
+        # Effective per-run limits (issue #97), already narrowed to the
+        # agent's ceilings. The agent clamps them to its own config again.
+        payload["run_limits"] = run_limits
     payload_bytes = json.dumps(payload).encode('utf-8')
 
     params: dict[str, Any] = {
@@ -323,5 +330,5 @@ async def invoke_agent_ws(
                     yield {"type": "structured", "content": data}
 
     except Exception as e:
-        logger.error("WebSocket invocation failed: %s", e)
-        yield {"type": "error", "content": str(e)}
+        # The router forwards this frame to the WebSocket client unchanged.
+        yield {"type": "error", "content": caller_error_detail(e, "Invocation failed", logger)}
