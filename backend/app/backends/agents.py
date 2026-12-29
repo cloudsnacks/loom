@@ -37,6 +37,7 @@ from app.backends.base import (
     ResumeRequest,
     ToolDecision,
 )
+from app.backends.options import check_options
 from app.backends.registry import DEFAULT_BACKEND, UnknownBackendError, backend_for, get_registry
 from app.dependencies.auth import UserInfo
 from app.models.agent import Agent
@@ -138,6 +139,9 @@ def create(request: Any, system_prompt: str, tags: dict[str, str], db: Session) 
             status.HTTP_409_CONFLICT,
             detail=f"An agent named '{request.name}' already exists on {backend.display_name} (id={existing.id})",
         )
+
+    if wrong := check_options(backend, managed, request.backend_options or {}):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=wrong)
 
     options: dict[str, Any] = {
         "model_id": request.model_id,

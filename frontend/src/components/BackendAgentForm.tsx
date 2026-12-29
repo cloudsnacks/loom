@@ -5,7 +5,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { ResourceTagFields } from "@/components/ResourceTagFields";
-import { agentKinds, buildBackendAgentRequest, optionFieldsFor, type BackendAgentRequest, type BackendInfo } from "@/lib/backends";
+import { agentKinds, buildBackendAgentRequest, optionFieldsFor, type BackendAgentRequest, type BackendInfo, type FieldValue, type OptionChoice, type OptionField } from "@/lib/backends";
 
 interface BackendAgentFormProps {
   backend: BackendInfo;
@@ -13,6 +13,76 @@ interface BackendAgentFormProps {
   onCancel: () => void;
   groupRestriction?: string;
   ownerRestriction?: string;
+}
+
+interface OptionInputProps {
+  field: OptionField;
+  value: FieldValue | undefined;
+  onChange: (value: FieldValue) => void;
+}
+
+const boxClass = "mt-0.5 h-4 w-4 shrink-0 accent-primary";
+
+/** Radio buttons or checkboxes with a line on each choice, so nothing has to be opened to compare them. */
+function ChoiceInput({ field, value, onChange }: OptionInputProps) {
+  const id = `backend-option-${field.name}`;
+  const several = field.kind === "choices";
+  const ticked = Array.isArray(value) ? value : [];
+  const chosen = typeof value === "string" ? value : field.default ?? "";
+  const none: OptionChoice[] = several || field.required || field.default ? [] : [{ value: "", label: "None", help: "" }];
+  return (
+    <fieldset className="min-w-0 space-y-1.5" aria-describedby={field.help ? `${id}-help` : undefined}>
+      <legend className="text-xs font-medium">{field.label}{field.required || (!several && field.default) ? "" : " (optional)"}</legend>
+      {field.help && <p id={`${id}-help`} className="text-[11px] text-muted-foreground">{field.help}</p>}
+      {[...none, ...(field.choices ?? [])].map((choice) => (
+        <label key={choice.value} className="flex cursor-pointer items-start gap-2 rounded-md py-1 text-xs">
+          <input
+            type={several ? "checkbox" : "radio"}
+            name={id}
+            className={boxClass}
+            checked={several ? ticked.includes(choice.value) : chosen === choice.value}
+            onChange={() => {
+              if (!several) onChange(choice.value);
+              else onChange(ticked.includes(choice.value) ? ticked.filter((v) => v !== choice.value) : [...ticked, choice.value]);
+            }}
+          />
+          <span className="min-w-0 break-words">
+            {choice.label}
+            {choice.help && <span className="block text-[11px] text-muted-foreground">{choice.help}</span>}
+          </span>
+        </label>
+      ))}
+    </fieldset>
+  );
+}
+
+/** One field that the backend asks for. */
+function OptionInput({ field, value, onChange }: OptionInputProps) {
+  const id = `backend-option-${field.name}`;
+  if (field.kind === "choice" || field.kind === "choices") return <ChoiceInput field={field} value={value} onChange={onChange} />;
+  if (field.kind === "switch") {
+    return (
+      <label className="flex cursor-pointer items-start gap-2 text-xs">
+        <input type="checkbox" role="switch" id={id} className={boxClass} checked={value === true} onChange={(e) => onChange(e.target.checked)} />
+        <span className="min-w-0 break-words">
+          <span className="font-medium">{field.label}</span>
+          {field.help && <span className="block text-[11px] text-muted-foreground">{field.help}</span>}
+        </span>
+      </label>
+    );
+  }
+  const text = typeof value === "string" ? value : "";
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor={id} className="text-xs">{field.label}{field.required ? "" : " (optional)"}</Label>
+      {field.kind === "list" ? (
+        <Textarea id={id} className="font-mono text-xs" rows={2} value={text} onChange={(e) => onChange(e.target.value)} />
+      ) : (
+        <Input id={id} value={text} onChange={(e) => onChange(e.target.value)} />
+      )}
+      {field.help && <p className="text-[11px] text-muted-foreground">{field.help}</p>}
+    </div>
+  );
 }
 
 /** Create an agent on a backend other than AgentCore, which has its own guided wizard. */
@@ -27,7 +97,7 @@ export function BackendAgentForm({ backend, onSubmit, onCancel, groupRestriction
   const modelId = chosenModel || (managed ? models[0] ?? "" : "");
   const [instructions, setInstructions] = useState("");
   const [optionsJson, setOptionsJson] = useState("");
-  const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
+  const [fieldValues, setFieldValues] = useState<Record<string, FieldValue>>({});
   const fields = optionFieldsFor(backend, managed);
   const [tags, setTags] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
@@ -111,21 +181,14 @@ export function BackendAgentForm({ backend, onSubmit, onCancel, groupRestriction
         <Textarea id="backend-agent-instructions" rows={5} value={instructions} onChange={(e) => setInstructions(e.target.value)} />
       </div>
 
-      {fields.map((field) => {
-        const id = `backend-option-${field.name}`;
-        const set = (value: string) => setFieldValues((current) => ({ ...current, [field.name]: value }));
-        return (
-          <div key={field.name} className="space-y-1.5">
-            <Label htmlFor={id} className="text-xs">{field.label}{field.required ? "" : " (optional)"}</Label>
-            {field.kind === "list" ? (
-              <Textarea id={id} className="font-mono text-xs" rows={2} value={fieldValues[field.name] ?? ""} onChange={(e) => set(e.target.value)} />
-            ) : (
-              <Input id={id} value={fieldValues[field.name] ?? ""} onChange={(e) => set(e.target.value)} />
-            )}
-            {field.help && <p className="text-[11px] text-muted-foreground">{field.help}</p>}
-          </div>
-        );
-      })}
+      {fields.map((field) => (
+        <OptionInput
+          key={field.name}
+          field={field}
+          value={fieldValues[field.name]}
+          onChange={(value) => setFieldValues((current) => ({ ...current, [field.name]: value }))}
+        />
+      ))}
 
       <details>
         <summary className="cursor-pointer text-xs text-muted-foreground">Advanced: options for {backend.display_name}</summary>

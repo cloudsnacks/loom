@@ -21,6 +21,8 @@ from app.backends import (
     DeploymentState,
     DeploymentStatus,
     InvokeRequest,
+    OptionChoice,
+    OptionField,
     Pause,
     PendingQuestion,
     PendingToolCall,
@@ -176,6 +178,56 @@ class TestBackendAgents(unittest.TestCase):
         self.assertEqual(json.loads(agent.backend_ref), {"namespace": "ns", "name": "support_bot"})
         described = self.client.get(f"/api/agents/{agent.id}/backend").json()
         self.assertEqual(described["kind"], "fake")
+
+    def _with_choices(self) -> None:
+        self.backend.supported.add(Capability.CUSTOM_CODE)
+        choices = (OptionChoice("small", "Small"), OptionChoice("large", "Large", "Costs more"))
+        self.backend.option_fields = lambda: (
+            OptionField("note", "Note"),
+            OptionField("size", "Size", kind="choice", required=True, managed=True, choices=choices),
+            OptionField("sizes", "More sizes", kind="choices", choices=choices),
+            OptionField("careful", "Be careful", kind="switch"),
+        )
+
+    def test_what_was_chosen_reaches_the_backend_as_it_came(self) -> None:
+        self._with_choices()
+        chosen = {"note": ["anything"], "size": "large", "sizes": ["large", "small"], "careful": True, "unnamed": 1}
+        response = self._create(backend_options=chosen)
+        self.assertEqual(response.status_code, 201, response.text)
+        (spec,) = self.backend.deployed
+        self.assertEqual({key: spec.options[key] for key in chosen}, chosen)
+        self.assertEqual(self._create(name="own", source="deploy", backend_options=None).status_code, 201)
+        for number, empty in enumerate(({}, {"sizes": [], "careful": False}, {"sizes": None})):
+            response = self._create(name=f"empty_{number}", backend_options={"size": "small", **empty})
+            self.assertEqual(response.status_code, 201, response.text)
+
+    def test_what_is_not_among_the_choices_is_refused_by_the_fields_name(self) -> None:
+        self._with_choices()
+        for wrong, why in (
+            ({"size": "huge"}, 'Size cannot be "huge". It can be: small, large.'),
+            ({"size": ["small"]}, 'Size cannot be ["small"]. It can be: small, large.'),
+            ({"size": ""}, 'Size cannot be "". It can be: small, large.'),
+            ({"size": None}, "Size is needed."),
+            ({"sizes": "small"}, 'More sizes is a list, not "small". It can have: small, large.'),
+            ({"sizes": ["small", "huge"]}, 'More sizes cannot have "huge". It can have: small, large.'),
+            ({"sizes": [{"a": 1}]}, 'More sizes cannot have {"a": 1}. It can have: small, large.'),
+            ({"sizes": ["small", "small"]}, "More sizes names the same choice twice."),
+            ({"careful": "on"}, 'Be careful is either true or false, not "on".'),
+            ({"careful": 1}, "Be careful is either true or false, not 1."),
+        ):
+            response = self._create(backend_options={"size": "small", **wrong})
+            self.assertEqual((response.status_code, response.json()["detail"]), (422, why))
+        response = self._create(source="deploy", backend_options={"size": "small"})
+        self.assertEqual((response.status_code, response.json()["detail"]), (422, "Size is only for managed agents."))
+        response = self._create(backend_options={"size": "x" * 1000})
+        self.assertLess(len(response.json()["detail"]), 200)
+        self.assertEqual((self.backend.deployed, self.db.query(Agent).count()), ([], 0))
+
+    def test_a_field_without_any_choice_left_can_be_left_empty_only(self) -> None:
+        self.backend.option_fields = lambda: (OptionField("size", "Size", kind="choice"),)
+        response = self._create(backend_options={"size": "small"})
+        self.assertIn("It can be: nothing at the moment.", response.json()["detail"])
+        self.assertEqual(self._create(backend_options={}).status_code, 201)
 
     def test_create_refuses_what_the_backend_cannot_do(self) -> None:
         self.assertEqual(self._create(backend="nope").status_code, 400)

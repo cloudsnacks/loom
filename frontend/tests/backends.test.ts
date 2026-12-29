@@ -87,6 +87,31 @@ test("what the API would refuse is caught first", () => {
   assert.equal(error({}), null);
 });
 
+test("what is chosen, ticked and switched on becomes backend options", () => {
+  const choices = [{ value: "a", label: "A", help: "" }, { value: "b", label: "B", help: "" }];
+  const field = { label: "Field", help: "", required: false, managed: null };
+  const fields = [
+    { ...field, name: "one", kind: "choice" as const, choices },
+    { ...field, name: "preset", kind: "choice" as const, choices, default: "a" },
+    { ...field, name: "some", kind: "choices" as const, choices },
+    { ...field, name: "on", kind: "switch" as const, required: true },
+  ];
+  const options = (fieldValues: Record<string, string | string[] | boolean>) => {
+    const built = buildBackendAgentRequest({ ...form, fields, fieldValues });
+    assert.ok(built.ok);
+    return built.request.backend_options;
+  };
+  assert.deepEqual(options({}), { preset: "a" });
+  assert.deepEqual(options({ one: "", some: [], on: false }), { preset: "a" });
+  // In the order of the choices, whichever was ticked first.
+  assert.deepEqual(options({ one: "b", preset: "b", some: ["b", "a"], on: true }), { one: "b", preset: "b", some: ["a", "b"], on: true });
+
+  for (const kind of ["choice", "choices"] as const) {
+    const needed = buildBackendAgentRequest({ ...form, fields: [{ ...field, name: "x", kind, choices, required: true }] });
+    assert.ok(!needed.ok && needed.error === "Field is needed.");
+  }
+});
+
 test("the backend's option fields become backend options", () => {
   const fields = [
     { name: "image", label: "Image", kind: "text" as const, help: "", required: true, managed: false },

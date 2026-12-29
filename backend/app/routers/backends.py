@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.backends import backend_for, get_registry
+from app.backends.options import option_fields
 from app.backends.registry import offered_first
 from app.backends.usage import usage_in_use
 from app.db import get_db
@@ -22,6 +23,12 @@ router = APIRouter(tags=["backends"])
 logger = logging.getLogger(__name__)
 
 
+class OptionChoiceInfo(BaseModel):
+    value: str
+    label: str
+    help: str
+
+
 class OptionFieldInfo(BaseModel):
     name: str
     label: str
@@ -29,6 +36,8 @@ class OptionFieldInfo(BaseModel):
     help: str
     required: bool
     managed: bool | None
+    choices: list[OptionChoiceInfo] = []
+    default: str = ""
 
 
 class BackendInfo(BaseModel):
@@ -66,7 +75,7 @@ def list_backends(user: UserInfo = Depends(require_scopes("agent:read"))) -> lis
             display_name=b.display_name,
             default=b.kind == default,
             capabilities=b.capabilities().as_list(),
-            option_fields=[OptionFieldInfo(**asdict(f)) for f in getattr(b, "option_fields", lambda: ())()],
+            option_fields=[OptionFieldInfo(**asdict(f)) for f in option_fields(b)],
             models=_models(b),
         )
         for b in get_registry().all()
