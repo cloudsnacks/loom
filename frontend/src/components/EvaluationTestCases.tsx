@@ -204,6 +204,9 @@ function EvaluatorPicker({
           ))}
         </div>
       </div>}
+      {elsewhere && evaluators.length === 0 && (
+        <p className="text-xs text-muted-foreground">{elsewhere} offers no checks at the moment, so a test case can't be saved.</p>
+      )}
       <div className="flex flex-col gap-3">
         {groups.map(([group, items]) => {
           const allOn = items.every((ev) => selected.includes(ev.id));
@@ -369,7 +372,7 @@ function TestCaseForm({
   saving: boolean;
 }) {
   const [showRecentSessions, setShowRecentSessions] = useState(false);
-  const canSave = form.name.trim() !== "" && form.prompt.trim() !== "" && form.evaluatorIds.length > 0;
+  const canSave = form.name.trim() !== "" && form.prompt.trim() !== "" && form.evaluatorIds.length > 0 && (!elsewhere || evaluators.length > 0);
   return (
     <Card className="border-primary/40">
       <CardHeader>
@@ -622,7 +625,7 @@ function EvaluatorRows({
                   </button>
                   {sessionId && onOpenSession && (
                     <button type="button" className="hover:underline" onClick={(e) => { e.stopPropagation(); onOpenSession(sessionId); }}>
-                      View in session trace
+                      {elsewhere ? "Open session" : "View in session trace"}
                     </button>
                   )}
                 </div>
@@ -841,10 +844,10 @@ function ErrorPanel({
         </div>
       )}
       <div className="flex items-center gap-2">
-        <Button size="sm" disabled={rescoring} onClick={onRescore} className="h-7 gap-1.5 text-xs">
+        {(!elsewhere || runState.answered) && <Button size="sm" disabled={rescoring} onClick={onRescore} className="h-7 gap-1.5 text-xs">
           {rescoring ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
           Score again
-        </Button>
+        </Button>}
         {sessionId && onOpenSession && (
           <Button size="sm" variant="outline" onClick={() => onOpenSession(sessionId)} className="h-7 text-xs">
             Open session
@@ -855,9 +858,9 @@ function ErrorPanel({
             View log group <ExternalLink className="h-3 w-3" />
           </a>
         )}
-        {runState.errors && runState.errors.length > 0 && (
+        {runState.errors && runState.errors.length > (elsewhere ? 1 : 0) && (
           <button type="button" className="ml-auto text-[11px] text-muted-foreground hover:underline" onClick={() => setShowRaw((v) => !v)}>
-            Raw error · {showRaw ? "Hide" : "Show"}
+            {elsewhere ? "All reasons" : "Raw error"} · {showRaw ? "Hide" : "Show"}
           </button>
         )}
       </div>
@@ -1211,6 +1214,8 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [runStates, setRunStates] = useState<Record<number, RunState>>({});
 
+  const onAgentCore = elsewhere === null;
+
   useEffect(() => { onFormOpenChange?.(form !== null); }, [form, onFormOpenChange]);
 
   // `silent` skips the loading-skeleton swap: refreshing after a run/rescore
@@ -1222,7 +1227,15 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
     if (!silent) setLoading(true);
     setError(null);
     try {
-      const [cases, evals, modelList] = await Promise.all([listTestCases(agentId), listEvaluators(agentId), fetchModels()]);
+      const [cases, evals, modelList] = await Promise.all([
+        listTestCases(agentId),
+        // Another backend that can't name its checks right now doesn't hide what was scored before.
+        onAgentCore ? listEvaluators(agentId) : listEvaluators(agentId).catch((e) => {
+          setError(`The checks can't be read at the moment: ${e instanceof Error ? e.message : "unknown error"}`);
+          return [];
+        }),
+        fetchModels(),
+      ]);
       setTestCases(cases);
       setEvaluators(evals);
       setModels(modelList);
@@ -1231,14 +1244,14 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [agentId]);
+  }, [agentId, onAgentCore]);
 
   useEffect(() => { void load(); }, [load]);
 
   useEffect(() => {
     setSetup(null);
-    if (elsewhere) getEvaluationSetup(agentId).then(setSetup).catch((e) => toast.error(e instanceof Error ? e.message : "Failed to load the agent's tools"));
-  }, [agentId, elsewhere]);
+    if (!onAgentCore) getEvaluationSetup(agentId).then(setSetup).catch((e) => toast.error(e instanceof Error ? e.message : "Failed to load the agent's tools"));
+  }, [agentId, onAgentCore]);
 
   const formModels = useMemo(
     () => (elsewhere ? allowedModels.map((id) => models.find((m) => m.model_id === id) ?? ({ model_id: id, display_name: id } as ModelOption)) : models),
@@ -1612,7 +1625,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
         {error && <p className="text-sm text-destructive">{error}</p>}
         {loading && <Skeleton className="h-24" />}
 
-        {!loading && testCases.length === 0 && (
+        {!loading && testCases.length === 0 && (onAgentCore || !error) && (
           <div className="flex flex-col gap-3 py-6 text-center">
             <p className="text-sm text-muted-foreground">No test cases yet.</p>
             <ol className="mx-auto flex max-w-sm flex-col gap-1.5 text-left text-xs text-muted-foreground">
@@ -1676,7 +1689,8 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
                       name: tc.name,
                       prompt: tc.prompt,
                       expectedResponse: tc.expected_response ?? "",
-                      evaluatorIds: tc.evaluator_ids,
+                      // A check that the backend no longer offers can't be seen in the form, nor saved.
+                      evaluatorIds: onAgentCore || evaluators.length === 0 ? tc.evaluator_ids : tc.evaluator_ids.filter((id) => evaluators.some((ev) => ev.id === id)),
                       expectedTools: tc.expected_tools,
                       passThreshold: String(tc.pass_threshold),
                       modelId: tc.model_id ?? "",
