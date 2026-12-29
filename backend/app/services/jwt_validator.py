@@ -1,6 +1,7 @@
 """JWT token validation — supports Cognito and generic OIDC issuers."""
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -49,6 +50,25 @@ def _get_signing_key(jwks: dict[str, Any], kid: str) -> tuple[Any, str]:
     raise ValueError(f"Key with kid={kid} not found in JWKS (available: {available_kids})")
 
 
+_COGNITO_ISSUER = re.compile(r"https://(issuer-)?cognito-idp\.[a-z0-9-]+\.amazonaws\.com(\.cn)?/[A-Za-z0-9_-]+")
+
+
+def is_cognito_issuer(issuer: str) -> bool:
+    """Whether an issuer URL is that of an Amazon Cognito user pool."""
+    return _COGNITO_ISSUER.fullmatch(issuer) is not None
+
+
+# Modified by cloudsnacks (FORK_PATCHES.md): a Cognito access token names its app client in
+# ``client_id`` and has an ``aud`` only when a resource was asked for. A Cognito ID token has the
+# client as its ``aud``, so the two are told apart by ``token_use``.
+def _check_cognito_access_token(claims: dict[str, Any], audience: str) -> None:
+    if claims.get("token_use") != "access":
+        raise jwt.InvalidTokenError("Not an access token")
+    issued_to = claims["aud"] if "aud" in claims else claims.get("client_id")
+    if audience not in (issued_to if isinstance(issued_to, list) else [issued_to]):
+        raise jwt.InvalidAudienceError("The token was issued to another client")
+
+
 def validate_token(
     token: str,
     jwks_uri: str,
@@ -74,8 +94,10 @@ def validate_token(
     jwks = _get_jwks(jwks_uri)
     public_key, algorithm = _get_signing_key(jwks, kid)
 
+    # Modified by cloudsnacks (FORK_PATCHES.md): Cognito's tokens are checked below.
+    cognito_client = audience if audience and is_cognito_issuer(issuer) else None
     options = {}
-    if audience is None:
+    if audience is None or cognito_client:
         options["verify_aud"] = False
 
     claims = jwt.decode(
@@ -83,9 +105,11 @@ def validate_token(
         key=public_key,
         algorithms=[algorithm],
         issuer=issuer,
-        audience=audience,
+        audience=None if cognito_client else audience,
         options=options,
     )
+    if cognito_client:
+        _check_cognito_access_token(claims, cognito_client)
 
     return claims
 

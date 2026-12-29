@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { assertHttpsUrl, navigateToExternal } from "@/lib/navigation";
-import { endSessionUrl, isRefused, onceAtATime, tokensAfterRefresh } from "@/lib/oidcSession";
+import { cognitoSignOutUrl, endSessionUrl, isCognitoIssuer, isRefused, onceAtATime, tokensAfterRefresh } from "@/lib/oidcSession";
 import { AUTO_SIGN_IN_KEY, sameOriginPath, shouldAutoSignIn } from "@/lib/oidcAutoSignIn";
 import {
   fetchAuthConfig,
@@ -182,12 +182,18 @@ function issuedBySameHost(token: string, url: string): boolean {
 }
 
 // Modified by cloudsnacks (FORK_PATCHES.md): a public client of a generic OIDC provider
-// refreshes its tokens at the provider. Returns null when it cannot (no refresh token, a
-// confidential client, or the provider refused), and the caller then ends the session. Throws
-// when the provider gave no usable answer, which leaves the session as it is.
-async function refreshExternalTokens(current: AuthTokens, cfg: AuthConfig): Promise<AuthTokens | null> {
-  if (!current.refreshToken || cfg.client_type === "confidential" || !cfg.token_endpoint) return null;
+// refreshes its tokens at the provider, and one of a Cognito user pool at Cognito. Returns null
+// when it cannot (no refresh token, a confidential client, or the provider refused), and the
+// caller then ends the session. Throws when the provider gave no usable answer, which leaves the
+// session as it is.
+async function renewTokens(current: AuthTokens, cfg: AuthConfig): Promise<AuthTokens | null> {
+  if (!current.refreshToken) return null;
   try {
+    if (!isExternalOIDC(cfg)) {
+      const renewed = (await refreshTokens(current.refreshToken, cognitoClientId(cfg), cfg.region)).AuthenticationResult;
+      return renewed ? { ...current, idToken: renewed.IdToken, accessToken: renewed.AccessToken } : null;
+    }
+    if (cfg.client_type === "confidential" || !cfg.token_endpoint) return null;
     return tokensAfterRefresh(current, await refreshOIDCTokens(current.refreshToken, cfg));
   } catch (e) {
     if (isRefused(e)) return null;
@@ -311,8 +317,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const groups = hasMappings
           ? rawGroups.flatMap((g) => mappings[g] ?? [])
           : rawGroups;
+        // Modified by cloudsnacks (FORK_PATCHES.md): Cognito's user name first, as the backend has it.
         const oidcUsername =
-            (claims.preferred_username as string)
+            (claims["cognito:username"] as string)
+            || (claims.preferred_username as string)
             || (claims.email as string)
             || (claims.name as string)
             || (claims.sub as string);
@@ -427,15 +435,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [config]);
 
-  // Modified by cloudsnacks (FORK_PATCHES.md): the one refresh at a generic OIDC provider, for the
-  // timer and for every request that got a 401. The new access token, or null when the session is
-  // over; then the tab goes to the provider, which may still know the person.
+  // Modified by cloudsnacks (FORK_PATCHES.md): the one refresh, for the timer and for
+  // every request that got a 401. The new access token, or null when the session is over; then the
+  // tab goes to a generic OIDC provider, which may still know the person.
   const renewRef = useRef<(() => Promise<string | null>) | null>(null);
   renewRef.current ??= onceAtATime(async () => {
     const current = tokensRef.current;
     const cfg = configRef.current;
     if (!current || !cfg) return null;
-    const refreshed = await refreshExternalTokens(current, cfg);
+    const refreshed = await renewTokens(current, cfg);
     // Signed out, or signed in anew, while the provider was asked.
     if (tokensRef.current !== current) return tokensRef.current?.accessToken ?? null;
     // At once and not with the next render: the old refresh token must not be sent again.
@@ -444,12 +452,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAuthToken(refreshed?.accessToken ?? null);
     if (refreshed) return refreshed.accessToken;
     setUser(null);
-    if (signInByItself(cfg, false)) setIsLoading(true);
+    if (isExternalOIDC(cfg) && signInByItself(cfg, false)) setIsLoading(true);
     return null;
   });
 
   const scheduleRefresh = useCallback(
-    (accessToken: string, refreshToken: string) => {
+    (accessToken: string) => {
       if (refreshTimerRef.current) {
         clearTimeout(refreshTimerRef.current);
       }
@@ -465,36 +473,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // provider before giving up.
           const config = configRef.current;
           if (!config) return;
-          if (isExternalOIDC(config)) {
-            try {
-              const renewed = await renewRef.current!();
-              if (renewed) scheduleRefresh(renewed, tokensRef.current?.refreshToken ?? "");
-            } catch {
-              if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
-              refreshTimerRef.current = setTimeout(refresh, REFRESH_AGAIN_MS);
-            }
-            return;
-          }
           try {
-            const result = await refreshTokens(
-              refreshToken,
-              cognitoClientId(config),
-              config.region,
-            );
-            if (result.AuthenticationResult) {
-              const newTokens: AuthTokens = {
-                idToken: result.AuthenticationResult.IdToken,
-                accessToken: result.AuthenticationResult.AccessToken,
-                refreshToken: refreshToken,
-              };
-              setTokens(newTokens);
-              setAuthToken(newTokens.accessToken);
-              scheduleRefresh(newTokens.accessToken, newTokens.refreshToken);
-            }
+            const renewed = await renewRef.current!();
+            if (renewed) scheduleRefresh(renewed);
           } catch {
-            setTokens(null);
-            setUser(null);
-            setAuthToken(null);
+            if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+            refreshTimerRef.current = setTimeout(refresh, REFRESH_AGAIN_MS);
           }
         };
         refreshTimerRef.current = setTimeout(refresh, refreshIn);
@@ -511,50 +495,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const currentTokens = tokensRef.current;
       const currentConfig = configRef.current;
       if (!currentTokens?.refreshToken || !currentConfig) return null;
-      if (isExternalOIDC(currentConfig)) {
-        // Only clear session if the token is actually expired — a 401 on a
-        // scope-restricted endpoint shouldn't nuke the entire session.
-        try {
-          const payload = currentTokens.accessToken.split(".")[1] ?? "";
-          const claims = JSON.parse(atob(payload));
-          // Modified by cloudsnacks (FORK_PATCHES.md): the request may have left with the token
-          // before this one, so it is sent once more.
-          if (claims.exp && claims.exp > Date.now() / 1000) {
-            return currentTokens.accessToken;
-          }
-        } catch { /* can't verify — clear to be safe */ }
-        // Modified by cloudsnacks (FORK_PATCHES.md): try a refresh at the provider first.
-        try {
-          const renewed = await renewRef.current!();
-          if (renewed) scheduleRefresh(renewed, tokensRef.current?.refreshToken ?? "");
-          return renewed;
-        } catch {
-          return null;
-        }
-      }
+      // Only clear session if the token is actually expired — a 401 on a
+      // scope-restricted endpoint shouldn't nuke the entire session.
       try {
-        const result = await refreshTokens(
-          currentTokens.refreshToken,
-          cognitoClientId(currentConfig),
-          currentConfig.region,
-        );
-        if (result.AuthenticationResult) {
-          const newTokens: AuthTokens = {
-            idToken: result.AuthenticationResult.IdToken,
-            accessToken: result.AuthenticationResult.AccessToken,
-            refreshToken: currentTokens.refreshToken,
-          };
-          setTokens(newTokens);
-          setAuthToken(newTokens.accessToken);
-          scheduleRefresh(newTokens.accessToken, newTokens.refreshToken);
-          return newTokens.accessToken;
+        const payload = currentTokens.accessToken.split(".")[1] ?? "";
+        const claims = JSON.parse(atob(payload));
+        // Modified by cloudsnacks (FORK_PATCHES.md): the request may have left with the token
+        // before this one, so it is sent once more.
+        if (claims.exp && claims.exp > Date.now() / 1000) {
+          return currentTokens.accessToken;
         }
+      } catch { /* can't verify — clear to be safe */ }
+      // Modified by cloudsnacks (FORK_PATCHES.md): try a refresh at the provider first.
+      try {
+        const renewed = await renewRef.current!();
+        if (renewed) scheduleRefresh(renewed);
+        return renewed;
       } catch {
-        setTokens(null);
-        setUser(null);
-        setAuthToken(null);
+        return null;
       }
-      return null;
     });
     return () => setOnUnauthorized(null);
   }, [scheduleRefresh]);
@@ -562,7 +521,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Schedule refresh for restored session tokens
   useEffect(() => {
     if (tokens?.refreshToken && tokens?.accessToken && !refreshTimerRef.current) {
-      scheduleRefresh(tokens.accessToken, tokens.refreshToken);
+      scheduleRefresh(tokens.accessToken);
     }
   }, [tokens, scheduleRefresh]);
 
@@ -599,7 +558,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           recordLogin(username, sessionId).catch(() => {});
         } catch { /* ignore */ }
 
-        scheduleRefresh(newTokens.accessToken, newTokens.refreshToken);
+        scheduleRefresh(newTokens.accessToken);
       }
     },
     [scheduleRefresh],
@@ -673,6 +632,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // names an end_session_endpoint ends its session there. From the login page Loom's own
     // session is usually gone already, so the ID token is a hint only when there still is
     // one, and it goes only to the host that issued it.
+    // A Cognito user pool takes parameters of its own and no ID token.
+    if (isCognitoIssuer(currentConfig?.issuer_url) && currentConfig?.authorization_endpoint) {
+      navigateToExternal(
+        cognitoSignOutUrl(currentConfig.authorization_endpoint, currentConfig.client_id || "", window.location.origin),
+        "sign-out URL",
+      );
+      return;
+    }
     const endSession = currentConfig?.end_session_endpoint;
     if (endSession && isExternalOIDC(currentConfig) && !["okta", "entra_id"].includes(currentConfig!.provider_type!)) {
       const hint = idToken && issuedBySameHost(idToken, endSession) ? idToken : null;

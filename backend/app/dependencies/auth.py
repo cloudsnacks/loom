@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Request, Security, WebSocket
 from fastapi.security import OAuth2AuthorizationCodeBearer, SecurityScopes
 
-from app.services.jwt_validator import validate_cognito_token, validate_token
+from app.services.jwt_validator import is_cognito_issuer, validate_cognito_token, validate_token
 from app.services.userinfo import read_userinfo
 
 logger = logging.getLogger(__name__)
@@ -435,7 +435,11 @@ def _build_user_from_external_claims(claims: dict[str, Any], idp: dict, token: s
     """
     sub = claims.get("sub", "")
     group_claim = idp.get("group_claim_path", "groups")
-    name_claims = ("preferred_username", "email", "name")
+    name_claims: tuple[str, ...] = ("preferred_username", "email", "name")
+    # Modified by cloudsnacks (FORK_PATCHES.md): the name that a person has when they sign in with the
+    # same user pool on Loom's own page.
+    if is_cognito_issuer(idp.get("issuer_url") or ""):
+        name_claims = ("username",)
 
     # Modified by cloudsnacks (FORK_PATCHES.md): a provider whose access tokens lack the group
     # claim or the user's name (Kanidm) has them read from its userinfo endpoint.
