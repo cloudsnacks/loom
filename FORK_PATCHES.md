@@ -25,8 +25,12 @@ status `tests`. If the merge conflicts, the pull request has upstream's commit a
 fails: merge `main` into that branch and resolve them there. While a pull request from a `sync/` branch is open, no other
 is offered.
 
+If upstream adds or changes a file in `.github/workflows`, GitHub refuses the push, since a workflow's token may not do that.
+The run fails and says so: make that merge by hand, and look at what the new workflow does.
+
 A person merges every sync, with a merge commit. We never rebase or squash one: upstream's history would be lost, and the
-next sync would meet the same changes again.
+next sync would meet the same changes again. After the merge, look at which issues and pull requests of this repository it
+closed, and reopen them: GitHub reads "Closes #21" in one of upstream's commits as our number 21.
 
 GitHub stops a schedule after 60 days without activity in the repository. The workflow's page then has a button to start it again.
 
