@@ -230,6 +230,17 @@ class TestCaseScoreDetail(BaseModel):
     level: Optional[str]
 
 
+class PersonVerdict(BaseModel):
+    """What a person thinks of a run's answer. It changes neither the scores nor whether the run passed."""
+    verdict: Literal["good", "bad"]
+    by: Optional[str]
+    at: Optional[str]
+
+
+class PersonVerdictRequest(BaseModel):
+    verdict: Optional[Literal["good", "bad"]]  # None takes it back
+
+
 class TestCaseRunDetailResponse(BaseModel):
     """Status, per-evaluator scores, and failure reasons for one test case run."""
     status: Optional[str]
@@ -238,6 +249,8 @@ class TestCaseRunDetailResponse(BaseModel):
     session_id: Optional[str] = None
     evaluation_mode: Optional[str] = None
     batch_job_id: Optional[str] = None
+    answered: bool = False
+    person_verdict: Optional[PersonVerdict] = None
 
 
 class TestCaseRunSummary(BaseModel):
@@ -249,6 +262,7 @@ class TestCaseRunSummary(BaseModel):
     errors: List[str] = []
     evaluation_mode: Optional[str] = None
     batch_job_id: Optional[str] = None
+    person_verdict: Optional[PersonVerdict] = None
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +429,18 @@ def _model_not_allowed(model_id: str | None, allowed_model_ids: list[str]) -> st
     if model_id and allowed_model_ids and model_id not in allowed_model_ids:
         return f"Model '{model_id}' is not in this agent's allowed models: {allowed_model_ids}"
     return None
+
+
+def _answered(db: Session, session_id: str) -> bool:
+    return db.query(Invocation.invocation_id).filter(
+        Invocation.session_id == session_id, Invocation.response_text.isnot(None)).first() is not None
+
+
+def _person_verdict(run: "EvaluationRun") -> Optional[PersonVerdict]:
+    if not run.person_verdict:
+        return None
+    at = run.person_verdict_at
+    return PersonVerdict(verdict=run.person_verdict, by=run.person_verdict_by, at=(at.isoformat() + "Z") if at else None)
 
 
 def _from_backend(agent: Agent, method: str) -> Any:
@@ -1253,6 +1279,8 @@ def get_test_case_last_run(
         status=run.status,
         scores=[TestCaseScoreDetail(**s) for s in run.get_results()],
         errors=run.get_errors(),
+        answered=_answered(db, run.session_id),
+        person_verdict=_person_verdict(run),
         session_id=run.session_id,
         evaluation_mode=run.evaluation_mode,
         batch_job_id=run.batch_job_id,
@@ -1282,11 +1310,9 @@ def rescore_test_case(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Agent has no runtime")
 
     if evaluated_elsewhere(agent):
-        answered = db.query(Invocation).filter(
-            Invocation.session_id == last_run.session_id, Invocation.response_text.isnot(None)).first()
         if last_run.status in _RUN_IN_PROGRESS:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This test case is still running")
-        if answered is None:
+        if not _answered(db, last_run.session_id):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="There is no answer to score. Run the test case again")
         return _run_on_backend(db, agent, tc, last_run.session_id, EvaluationCaller(user))
 
@@ -1320,6 +1346,7 @@ def list_test_case_runs(
             errors=r.get_errors(),
             evaluation_mode=r.evaluation_mode,
             batch_job_id=r.batch_job_id,
+            person_verdict=_person_verdict(r),
         )
         for r in runs
     ]
@@ -1409,7 +1436,34 @@ def get_test_case_run(
         status=run.status,
         scores=[TestCaseScoreDetail(**s) for s in run.get_results()],
         errors=run.get_errors(),
+        answered=_answered(db, run.session_id),
+        person_verdict=_person_verdict(run),
         session_id=run.session_id,
         evaluation_mode=run.evaluation_mode,
         batch_job_id=run.batch_job_id,
     )
+
+
+@router.put("/{agent_id}/evaluations/test-cases/{test_case_id}/runs/{batch_evaluation_id}/verdict",
+            response_model=TestCaseRunDetailResponse)
+def set_person_verdict(
+    agent_id: int,
+    test_case_id: int,
+    batch_evaluation_id: str,
+    request: PersonVerdictRequest,
+    user: UserInfo = Depends(require_scopes("agent:write")),
+    db: Session = Depends(get_db),
+) -> TestCaseRunDetailResponse:
+    """Keep what the caller thinks of a run's answer beside its scores, in place of an earlier verdict."""
+    detail = get_test_case_run(agent_id, test_case_id, batch_evaluation_id, user, db)
+    if detail.status not in ("COMPLETED", "ERROR") or not detail.answered:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This run has no answer to judge")
+    db.query(EvaluationRun).filter(EvaluationRun.id == int(batch_evaluation_id)).update({
+        EvaluationRun.person_verdict: request.verdict,
+        EvaluationRun.person_verdict_by: user.username if request.verdict else None,
+        EvaluationRun.person_verdict_at: datetime.utcnow() if request.verdict else None,
+        # When the run ended, from which the page tells how long it took.
+        EvaluationRun.updated_at: EvaluationRun.updated_at,
+    })
+    db.commit()
+    return get_test_case_run(agent_id, test_case_id, batch_evaluation_id, user, db)

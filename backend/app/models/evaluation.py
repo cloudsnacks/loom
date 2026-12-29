@@ -112,6 +112,10 @@ class EvaluationRun(Base):
     batch_job_ids = Column(Text, nullable=True)
     # Modified by cloudsnacks (FORK_PATCHES.md): who started a run that another backend scores.
     started_by = Column(String, nullable=True)
+    # Modified by cloudsnacks (FORK_PATCHES.md): what a person thinks of the answer, "good" or "bad", beside the scores.
+    person_verdict = Column(String, nullable=True)
+    person_verdict_by = Column(String, nullable=True)
+    person_verdict_at = Column(DateTime, nullable=True)
     results_json = Column(Text, nullable=False, default="[]")  # JSON list of {evaluator, value, label, explanation, level}
     errors_json = Column(Text, nullable=False, default="[]")
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)

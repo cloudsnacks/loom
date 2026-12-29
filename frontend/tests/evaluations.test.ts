@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { classifyResult, decidingScore } from "../src/lib/evaluations.ts";
+import { classifyResult, decidingScore, disagrees } from "../src/lib/evaluations.ts";
 
 const run = (...values: (number | null)[]) => ({ status: "COMPLETED", scores: values.map((value) => ({ value })) });
 
@@ -22,4 +22,12 @@ test("a run that nobody scored is neither passed nor failed", () => {
     assert.equal(classifyResult(true, run(null), 0.7, every), "error");
   }
   assert.equal(classifyResult(true, run(null, 0.9), 0.7, true), "pass");
+});
+
+test("a person disagrees only with a judge who said something", () => {
+  assert.equal(disagrees("pass", "bad"), true);
+  assert.equal(disagrees("fail", "good"), true);
+  assert.equal(disagrees("pass", "good"), false);
+  assert.equal(disagrees("error", "good"), false);
+  assert.equal(disagrees("fail", undefined), false);
 });

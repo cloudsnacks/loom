@@ -1413,7 +1413,7 @@ class TestEvaluationTestCases(unittest.TestCase):
         resp = self.client.get(f"/api/agents/{self.agent.id}/evaluations/test-cases/{created['id']}/last-run")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json(), {"status": None, "scores": [], "errors": [], "session_id": None,
-                                       "evaluation_mode": None, "batch_job_id": None})
+                                       "evaluation_mode": None, "batch_job_id": None, "answered": False, "person_verdict": None})
 
     @patch("app.backends.agentcore.agentcore_service.invoke_agent")
     def test_last_run_returns_status_and_scores(self, mock_invoke):

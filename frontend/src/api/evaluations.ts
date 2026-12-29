@@ -5,6 +5,7 @@ import type {
   EvaluatedExchangeResponse,
   EvaluationSetup,
   EvaluatorInfo,
+  PersonVerdict,
   EvaluationTestCase,
   EvaluationTestCaseRequest,
   RunAllResponse,
@@ -113,6 +114,19 @@ export function stopTestCaseRun(agentId: number, testCaseId: number, runId: stri
   return apiFetch<TestCaseRunDetailResponse>(
     `/api/agents/${agentId}/evaluations/test-cases/${testCaseId}/runs/${encodeURIComponent(runId)}/stop`,
     { method: "POST" },
+  );
+}
+
+/** Modified by cloudsnacks (FORK_PATCHES.md): say what you think of a run's answer; null takes it back. */
+export function setPersonVerdict(
+  agentId: number,
+  testCaseId: number,
+  runId: string,
+  verdict: PersonVerdict["verdict"] | null,
+): Promise<TestCaseRunDetailResponse> {
+  return apiFetch<TestCaseRunDetailResponse>(
+    `/api/agents/${agentId}/evaluations/test-cases/${testCaseId}/runs/${encodeURIComponent(runId)}/verdict`,
+    { method: "PUT", body: JSON.stringify({ verdict }) },
   );
 }
 

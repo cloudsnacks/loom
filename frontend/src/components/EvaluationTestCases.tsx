@@ -12,7 +12,7 @@ import { StatusPill } from "@/components/StatusPill";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useTimezone } from "@/contexts/TimezoneContext";
 import { formatRelativeDateTime } from "@/lib/format";
-import { evaluatorShortName, scoreVariant, formatScore, decidingScore, classifyResult, hasPartialErrors, cloudWatchLogGroupUrl, agentLogGroupName, runPhaseLabel, RUNNING_STATUSES, type ResultStatus } from "@/lib/evaluations";
+import { evaluatorShortName, scoreVariant, formatScore, decidingScore, disagrees, classifyResult, hasPartialErrors, cloudWatchLogGroupUrl, agentLogGroupName, runPhaseLabel, RUNNING_STATUSES, type ResultStatus } from "@/lib/evaluations";
 import { fetchModels } from "@/api/agents";
 import {
   getEvaluationSetup,
@@ -28,8 +28,9 @@ import {
   getTestCaseLastRun,
   listTestCaseRuns,
   getTestCaseRun,
+  setPersonVerdict,
 } from "@/api/evaluations";
-import type { EvaluatorInfo, EvaluationMode, EvaluationSetup, EvaluationTestCase, EvaluationTestCaseRequest, TestCaseScoreDetail, ModelOption, SessionResponse, TestCaseRunSummary as ApiTestCaseRunSummary } from "@/api/types";
+import type { EvaluatorInfo, EvaluationMode, EvaluationSetup, EvaluationTestCase, EvaluationTestCaseRequest, PersonVerdict, TestCaseScoreDetail, ModelOption, SessionResponse, TestCaseRunSummary as ApiTestCaseRunSummary } from "@/api/types";
 
 /** Author and run evaluations (on-demand or batch) for one agent, and review the latest
  * result per test case.
@@ -82,6 +83,8 @@ interface RunState {
   error: string | null;
   errors?: string[];
   sessionId?: string | null;
+  answered?: boolean;
+  personVerdict?: PersonVerdict | null;
   evaluationMode?: EvaluationMode | null;
   /** AgentCore batchEvaluationId, when the run was scored in batch mode. */
   batchJobId?: string | null;
@@ -626,11 +629,43 @@ function EvaluatorRows({
   );
 }
 
+/** Whether a person finds the answer good, kept beside what the judge said. */
+function PersonsView({ run, result, onVerdict }: {
+  run: RunState;
+  result: ResultStatus;
+  onVerdict: (verdict: PersonVerdict["verdict"] | null) => Promise<void>;
+}) {
+  const [saving, setSaving] = useState(false);
+  if (!run.answered || !["pass", "fail", "error"].includes(result)) return null;
+  const save = (verdict: PersonVerdict["verdict"] | null) => { setSaving(true); void onVerdict(verdict).finally(() => setSaving(false)); };
+  const said = run.personVerdict;
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 whitespace-normal border-t px-3.5 py-2.5 text-[12.5px]">
+      {said ? (
+        <>
+          <span>
+            {said.by ?? "Somebody"} says: a {said.verdict} answer. {result === "error" ? "The judge couldn't score it." : `The judge said ${result === "pass" ? "passed" : "failed"}.`}
+          </span>
+          <button type="button" className="text-primary hover:underline disabled:opacity-50" disabled={saving} onClick={() => save(null)}>Undo</button>
+        </>
+      ) : (
+        <>
+          <span className="font-medium">Was this a good answer?</span>
+          <Button size="sm" variant="outline" className="h-7 text-xs" disabled={saving} onClick={() => save("good")}>Yes</Button>
+          <Button size="sm" variant="outline" className="h-7 text-xs" disabled={saving} onClick={() => save("bad")}>No</Button>
+          <span className="text-muted-foreground">The judge is a model and can be mistaken.</span>
+        </>
+      )}
+    </div>
+  );
+}
+
 /** One-line collapsed rows for every run except the latest (which has its
  * own card above) — expanding a row reuses the same evaluator-rows list. */
 function EarlierRunsList({
   tc,
   elsewhere,
+  onVerdict,
   history,
   expandedRunId,
   onToggleRun,
@@ -639,6 +674,7 @@ function EarlierRunsList({
 }: {
   tc: EvaluationTestCase;
   elsewhere: string | null;
+  onVerdict: (runId: string, verdict: PersonVerdict["verdict"] | null) => Promise<void>;
   history: RunHistoryState | undefined;
   expandedRunId: string | null;
   onToggleRun: (batchEvaluationId: string) => void;
@@ -714,6 +750,13 @@ function EarlierRunsList({
                     passThreshold={tc.pass_threshold}
                     sessionId={runDetail.sessionId}
                     onOpenSession={onOpenSession}
+                  />
+                )}
+                {elsewhere && runDetail && !runDetail.loading && !runDetail.error && (
+                  <PersonsView
+                    run={runDetail}
+                    result={classifyResult(true, runDetail, tc.pass_threshold, true)}
+                    onVerdict={(verdict) => onVerdict(run.batch_evaluation_id, verdict)}
                   />
                 )}
               </div>
@@ -812,6 +855,7 @@ function ErrorPanel({
 function TestCaseRow({
   tc,
   elsewhere,
+  onVerdict,
   expanded,
   onToggle,
   onEdit,
@@ -833,6 +877,7 @@ function TestCaseRow({
 }: {
   tc: EvaluationTestCase;
   elsewhere: string | null;
+  onVerdict: (runId: string, verdict: PersonVerdict["verdict"] | null) => Promise<void>;
   expanded: boolean;
   onToggle: () => void;
   onEdit: () => void;
@@ -903,7 +948,12 @@ function TestCaseRow({
       >
         <TableCell>{expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}</TableCell>
         <TableCell className="min-w-0 max-w-0">
-          <div className="truncate font-mono text-xs font-medium">{tc.name}</div>
+          <div className="truncate font-mono text-xs font-medium">
+            {tc.name}
+            {elsewhere && disagrees(resultStatus, runState?.personVerdict?.verdict) && (
+              <span className="ml-2 font-sans font-normal text-warning">{runState!.personVerdict!.by ?? "Somebody"} disagrees</span>
+            )}
+          </div>
           <div className="truncate text-[11px] text-muted-foreground">{tc.prompt}</div>
         </TableCell>
         <TableCell className="truncate text-xs text-muted-foreground">
@@ -1010,6 +1060,9 @@ function TestCaseRow({
                   />
                 </div>
               )}
+              {elsewhere && runState && !runState.loading && tc.last_batch_evaluation_id && (
+                <PersonsView run={runState} result={resultStatus} onVerdict={(verdict) => onVerdict(tc.last_batch_evaluation_id!, verdict)} />
+              )}
             </div>
             <div>
               <div className="mb-1.5 flex items-center gap-2">
@@ -1019,6 +1072,7 @@ function TestCaseRow({
               <EarlierRunsList
                 tc={tc}
                 elsewhere={elsewhere}
+                onVerdict={onVerdict}
                 history={history}
                 expandedRunId={expandedRunId}
                 onToggleRun={onToggleRun}
@@ -1202,7 +1256,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
     });
     try {
       const detail = await getTestCaseLastRun(agentId, tc.id);
-      setRunStates((prev) => ({ ...prev, [tc.id]: { status: detail.status, scores: detail.scores, loading: false, error: null, errors: detail.errors, sessionId: detail.session_id, evaluationMode: detail.evaluation_mode, batchJobId: detail.batch_job_id, batchEvaluationId } }));
+      setRunStates((prev) => ({ ...prev, [tc.id]: { status: detail.status, scores: detail.scores, loading: false, error: null, errors: detail.errors, sessionId: detail.session_id, answered: detail.answered, personVerdict: detail.person_verdict, evaluationMode: detail.evaluation_mode, batchJobId: detail.batch_job_id, batchEvaluationId } }));
     } catch (e) {
       setRunStates((prev) => ({ ...prev, [tc.id]: { status: null, scores: [], loading: false, error: e instanceof Error ? e.message : "Failed to load results", batchEvaluationId } }));
     }
@@ -1226,7 +1280,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
     setHistoryRunStates((prev) => ({ ...prev, [batchEvaluationId]: { status: null, scores: [], loading: true, error: null } }));
     try {
       const detail = await getTestCaseRun(agentId, tc.id, batchEvaluationId);
-      setHistoryRunStates((prev) => ({ ...prev, [batchEvaluationId]: { status: detail.status, scores: detail.scores, loading: false, error: null, errors: detail.errors, sessionId: detail.session_id, evaluationMode: detail.evaluation_mode, batchJobId: detail.batch_job_id } }));
+      setHistoryRunStates((prev) => ({ ...prev, [batchEvaluationId]: { status: detail.status, scores: detail.scores, loading: false, error: null, errors: detail.errors, sessionId: detail.session_id, answered: detail.answered, personVerdict: detail.person_verdict, evaluationMode: detail.evaluation_mode, batchJobId: detail.batch_job_id } }));
     } catch (e) {
       setHistoryRunStates((prev) => ({ ...prev, [batchEvaluationId]: { status: null, scores: [], loading: false, error: e instanceof Error ? e.message : "Failed to load run" } }));
     }
@@ -1335,6 +1389,22 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
       toast.error(e instanceof Error ? e.message : "Failed to run test case");
     } finally {
       setRunningId(null);
+    }
+  };
+
+  const handleVerdict = async (tc: EvaluationTestCase, runId: string, verdict: PersonVerdict["verdict"] | null) => {
+    try {
+      const { person_verdict: personVerdict } = await setPersonVerdict(agentId, tc.id, runId, verdict);
+      setRunStates((prev) => {
+        const latest = prev[tc.id];
+        return latest?.batchEvaluationId === runId ? { ...prev, [tc.id]: { ...latest, personVerdict } } : prev;
+      });
+      setHistoryRunStates((prev) => {
+        const earlier = prev[runId];
+        return earlier ? { ...prev, [runId]: { ...earlier, personVerdict } } : prev;
+      });
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Failed to save what you think");
     }
   };
 
@@ -1562,6 +1632,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
                     key={tc.id}
                     tc={tc}
                     elsewhere={elsewhere}
+                    onVerdict={(runId, verdict) => handleVerdict(tc, runId, verdict)}
                     expanded={expandedId === tc.id}
                     onToggle={() => {
                       // Expanding only loads run history — the latest-run
@@ -1613,7 +1684,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
         {!loading && testCases.length > 0 && (
           <p className="text-[12px] text-muted-foreground">
             {elsewhere
-              ? "Passed: every score reached the test case's threshold. Failed: at least one stayed below. Couldn't score: nobody could judge the answer, so it counts as neither. The judge is a model and can be mistaken; click a row to read its reasons."
+              ? "Passed: every score reached the test case's threshold. Failed: at least one stayed below. Couldn't score: nobody could judge the answer, so it counts as neither. Click a row to read the judge's reasons and to say what you think."
               : "Scores of 0.70 or higher pass by default. Click a row for evaluator details and run history."}
           </p>
         )}
