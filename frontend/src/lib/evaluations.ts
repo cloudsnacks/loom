@@ -97,6 +97,11 @@ export function disagrees(result: ResultStatus, verdict: "good" | "bad" | undefi
   return (result === "pass" && verdict === "bad") || (result === "fail" && verdict === "good");
 }
 
+/** Modified by cloudsnacks (FORK_PATCHES.md): new drafts of test cases take the place of those that a person didn't tick. */
+export function withNewDrafts<T extends { keep: boolean }>(drafts: T[], written: T[]): T[] {
+  return [...drafts.filter((d) => d.keep), ...written];
+}
+
 /** True when a run has at least one real score but also at least one
  * evaluator error — some evaluators scored, others silently failed. Worth
  * a visible warning even though the run isn't a hard ERROR. */

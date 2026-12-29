@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { classifyResult, decidingScore, disagrees } from "../src/lib/evaluations.ts";
+import { classifyResult, decidingScore, disagrees, withNewDrafts } from "../src/lib/evaluations.ts";
 
 const run = (...values: (number | null)[]) => ({ status: "COMPLETED", scores: values.map((value) => ({ value })) });
 
@@ -30,4 +30,9 @@ test("a person disagrees only with a judge who said something", () => {
   assert.equal(disagrees("pass", "good"), false);
   assert.equal(disagrees("error", "good"), false);
   assert.equal(disagrees("fail", undefined), false);
+});
+
+test("new drafts replace only those that a person didn't tick", () => {
+  const drafts = [{ keep: true, answer: "corrected" }, { keep: false, answer: "" }];
+  assert.deepEqual(withNewDrafts(drafts, [{ keep: false, answer: "new" }]), [{ keep: true, answer: "corrected" }, { keep: false, answer: "new" }]);
 });
