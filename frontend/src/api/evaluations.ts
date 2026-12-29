@@ -3,6 +3,7 @@ import type {
   EvaluationOverviewResponse,
   EvaluationResultsResponse,
   EvaluatedExchangeResponse,
+  EvaluationSetup,
   EvaluatorInfo,
   EvaluationTestCase,
   EvaluationTestCaseRequest,
@@ -35,6 +36,11 @@ export function getEvaluatedExchange(agentId: number, traceId: string): Promise<
   return apiFetch<EvaluatedExchangeResponse>(
     `/api/agents/${agentId}/evaluations/traces/${encodeURIComponent(traceId)}/exchange`,
   );
+}
+
+/** Modified by cloudsnacks (FORK_PATCHES.md): who scores this agent's test cases, and what to know before a run. */
+export function getEvaluationSetup(agentId: number): Promise<EvaluationSetup> {
+  return apiFetch<EvaluationSetup>(`/api/agents/${agentId}/evaluations/setup`);
 }
 
 /** Evaluators available to pick for a test case (built-in + any custom). */

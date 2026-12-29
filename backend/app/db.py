@@ -213,6 +213,9 @@ def _migrate_add_columns(eng) -> None:
         # Modified by cloudsnacks (FORK_PATCHES.md): the backend an agent runs on.
         ("agents", "backend", "VARCHAR DEFAULT 'agentcore'"),
         ("agents", "backend_ref", "TEXT"),
+        # Modified by cloudsnacks (FORK_PATCHES.md): evaluations on other backends.
+        ("evaluation_test_cases", "expected_tools", "TEXT"),
+        ("evaluation_runs", "started_by", "VARCHAR"),
     ]
 
     is_postgres = eng.dialect.name == "postgresql"

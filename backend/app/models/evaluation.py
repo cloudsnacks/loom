@@ -38,6 +38,8 @@ class EvaluationTestCase(Base):
     pass_threshold = Column(Float, nullable=False, default=DEFAULT_PASS_THRESHOLD)
     model_id = Column(String, nullable=True)  # None = invoke with the agent's own configured model
     evaluation_mode = Column(String, nullable=False, default=DEFAULT_EVALUATION_MODE)  # "batch" or "on_demand"
+    # Modified by cloudsnacks (FORK_PATCHES.md): JSON list of the tools the agent should use; empty means not checked.
+    expected_tools = Column(Text, nullable=True)
     # Despite the name, this holds str(EvaluationRun.id) now, not an AWS batch
     # evaluation ID — kept so every existing "has this test case ever run?"
     # check (both here and in the frontend) keeps working unchanged.
@@ -59,6 +61,15 @@ class EvaluationTestCase(Base):
     def set_evaluator_ids(self, ids: list[str]) -> None:
         self.evaluator_ids = json.dumps(ids)
 
+    def get_expected_tools(self) -> list[str]:
+        try:
+            return json.loads(self.expected_tools or "[]")
+        except json.JSONDecodeError:
+            return []
+
+    def set_expected_tools(self, names: list[str]) -> None:
+        self.expected_tools = json.dumps(names) if names else None
+
     def to_dict(self) -> dict:
         return {
             "id": self.id,
@@ -67,6 +78,7 @@ class EvaluationTestCase(Base):
             "prompt": self.prompt,
             "expected_response": self.expected_response,
             "evaluator_ids": self.get_evaluator_ids(),
+            "expected_tools": self.get_expected_tools(),
             "pass_threshold": self.pass_threshold,
             "model_id": self.model_id,
             "evaluation_mode": self.evaluation_mode or DEFAULT_EVALUATION_MODE,
@@ -98,6 +110,8 @@ class EvaluationRun(Base):
     # Every batch job the run used (a retry adds a second one), so deleting
     # the run's test case can delete them all in AWS. JSON list.
     batch_job_ids = Column(Text, nullable=True)
+    # Modified by cloudsnacks (FORK_PATCHES.md): who started a run that another backend scores.
+    started_by = Column(String, nullable=True)
     results_json = Column(Text, nullable=False, default="[]")  # JSON list of {evaluator, value, label, explanation, level}
     errors_json = Column(Text, nullable=False, default="[]")
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)

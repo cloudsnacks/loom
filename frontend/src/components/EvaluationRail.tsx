@@ -14,6 +14,8 @@ interface EvaluationRailProps {
   runtimeId: string | null;
   summary: TestCaseRunSummary | null;
   onlineSource: OnlineEvaluationSource | null;
+  /** Modified by cloudsnacks (FORK_PATCHES.md): false when the agent's backend doesn't score live traffic. */
+  liveTraffic: boolean;
   onRefresh: () => void;
   refreshing: boolean;
   onRunAll?: () => void;
@@ -156,11 +158,11 @@ function OnlineEvaluationCard({
   );
 }
 
-export function EvaluationRail({ region, runtimeId, summary, onlineSource, onRefresh, refreshing, onRunAll, runningAll }: EvaluationRailProps) {
+export function EvaluationRail({ region, runtimeId, summary, onlineSource, liveTraffic, onRefresh, refreshing, onRunAll, runningAll }: EvaluationRailProps) {
   return (
     <div className="flex flex-col gap-3.5">
       <LatestTestRunCard summary={summary} onRunAll={onRunAll} runningAll={runningAll} />
-      <OnlineEvaluationCard region={region} runtimeId={runtimeId} source={onlineSource} onRefresh={onRefresh} refreshing={refreshing} />
+      {liveTraffic && <OnlineEvaluationCard region={region} runtimeId={runtimeId} source={onlineSource} onRefresh={onRefresh} refreshing={refreshing} />}
     </div>
   );
 }
