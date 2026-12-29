@@ -132,6 +132,9 @@ function formatStartedAgo(startIso: string | null | undefined): string {
   return `Started ${minutes}m ago`;
 }
 
+/** Columns that give way in a narrow table, so the result stays in sight. They keep their place for the rows' colSpan. */
+const NARROW_HIDDEN = "@max-lg:invisible @max-lg:overflow-hidden @max-lg:p-0";
+
 const EMPTY_FORM: FormState = { id: null, name: "", prompt: "", expectedResponse: "", evaluatorIds: [], expectedTools: [], passThreshold: "0.70", modelId: "", evaluationMode: "batch" };
 const PRESETS: Record<string, string[]> = {
   Quality: ["Builtin.Correctness", "Builtin.Faithfulness", "Builtin.Helpfulness", "Builtin.ResponseRelevance"],
@@ -172,7 +175,7 @@ function EvaluatorPicker({
   return (
     <div className="flex flex-col gap-3 rounded-lg bg-muted/40 p-3">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-medium">Evaluators · {selected.length} of {evaluators.length}</span>
+        <span className="text-xs font-medium">{elsewhere ? "Checks" : "Evaluators"} · {selected.length} of {evaluators.length}</span>
         {selected.length > 0 && (
           <button type="button" className="text-[11px] text-primary hover:underline" onClick={() => onChange([])}>Clear</button>
         )}
@@ -180,7 +183,7 @@ function EvaluatorPicker({
       <div className="relative">
         <Search className="absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-muted-foreground" />
         <Input
-          placeholder="Search evaluators..."
+          placeholder={elsewhere ? "Search checks..." : "Search evaluators..."}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           className="h-7 pl-7 text-xs"
@@ -220,9 +223,23 @@ function EvaluatorPicker({
                   {allOn ? "Deselect all" : "Select all"}
                 </button>
               </div>
-              <div className="flex flex-wrap gap-1.5">
+              <div className={elsewhere ? "flex flex-col gap-1.5" : "flex flex-wrap gap-1.5"}>
                 {items.map((ev) => {
                   const on = selected.includes(ev.id);
+                  if (elsewhere) {
+                    return (
+                      <button
+                        key={ev.id}
+                        type="button"
+                        aria-pressed={on}
+                        onClick={() => toggle(ev.id)}
+                        className={`flex flex-col gap-0.5 rounded-md border px-2.5 py-1.5 text-left transition-colors ${on ? "border-primary bg-primary/10" : "hover:bg-accent"}`}
+                      >
+                        <span className="text-xs font-medium">{on ? "✓ " : ""}{nameOf(ev)}</span>
+                        {ev.description && <span className="text-[11px] text-muted-foreground">{ev.description}</span>}
+                      </button>
+                    );
+                  }
                   return (
                     <button
                       key={ev.id}
@@ -363,16 +380,16 @@ function TestCaseForm({
           <div className="flex flex-col gap-1">
             <label className="text-xs text-muted-foreground">Name</label>
             <Input
-              placeholder="handles_missing_file"
+              placeholder={elsewhere ? "knows the capital of France" : "handles_missing_file"}
               value={form.name}
               onChange={(e) => onChange({ ...form, name: e.target.value })}
               className="font-mono text-sm"
             />
-            <span className="text-[11px] text-muted-foreground">snake_case, unique per agent</span>
+            <span className="text-[11px] text-muted-foreground">{elsewhere ? "A few words on what this tests" : "snake_case, unique per agent"}</span>
           </div>
           <div className="flex flex-col gap-1">
             <div className="flex items-center justify-between">
-              <label className="text-xs text-muted-foreground">Prompt</label>
+              <label className="text-xs text-muted-foreground">{elsewhere ? "Question" : "Prompt"}</label>
               <button
                 type="button"
                 className="text-[11px] text-primary hover:underline"
@@ -389,21 +406,21 @@ function TestCaseForm({
               />
             )}
             <Textarea
-              placeholder="Load data.csv and give me the mean of the price column"
+              placeholder={elsewhere ? "What is the capital of France?" : "Load data.csv and give me the mean of the price column"}
               value={form.prompt}
               onChange={(e) => onChange({ ...form, prompt: e.target.value })}
               rows={4}
               className="text-sm"
             />
-            <span className="text-[11px] text-muted-foreground">Prompt to send to the agent</span>
+            <span className="text-[11px] text-muted-foreground">{elsewhere ? "What the agent is asked" : "Prompt to send to the agent"}</span>
           </div>
           <div className="flex flex-col gap-1">
             <div className="flex items-center gap-1.5">
-              <label className="text-xs text-muted-foreground">Expected response</label>
+              <label className="text-xs text-muted-foreground">{elsewhere ? "Right answer" : "Expected response"}</label>
               <span className="rounded border px-1 py-0 text-[9px] uppercase tracking-wide text-muted-foreground">Optional</span>
             </div>
             <Textarea
-              placeholder="data.csv was not found. Upload it or give a path."
+              placeholder={elsewhere ? "Paris" : "data.csv was not found. Upload it or give a path."}
               value={form.expectedResponse}
               onChange={(e) => onChange({ ...form, expectedResponse: e.target.value })}
               rows={2}
@@ -414,9 +431,9 @@ function TestCaseForm({
           {setup?.checks_tools && (
             <ExpectedTools tools={setup.tools} value={form.expectedTools} onChange={(expectedTools) => onChange({ ...form, expectedTools })} />
           )}
-          <div className="flex items-end gap-3">
+          <div className={`flex gap-3 ${elsewhere ? "items-start" : "items-end"}`}>
             <div className="flex flex-col gap-1 w-32">
-              <label className="text-xs text-muted-foreground">Pass threshold</label>
+              <label className="text-xs text-muted-foreground">{elsewhere ? "Passes from" : "Pass threshold"}</label>
               <Input
                 type="number"
                 min={0}
@@ -426,6 +443,7 @@ function TestCaseForm({
                 onChange={(e) => onChange({ ...form, passThreshold: e.target.value })}
                 className="font-mono text-sm"
               />
+              {elsewhere && <span className="text-[11px] text-muted-foreground">0 to 1. Leave it if unsure.</span>}
             </div>
             <div className="flex flex-col gap-1 flex-1 min-w-0">
               <label className="text-xs text-muted-foreground">Model</label>
@@ -465,7 +483,7 @@ function TestCaseForm({
       </CardContent>
       <div className="flex flex-wrap items-center justify-end gap-2 px-6 pb-4">
         <span className="text-xs text-muted-foreground flex-1">
-          {form.evaluatorIds.length} evaluator{form.evaluatorIds.length === 1 ? "" : "s"} selected
+          {form.evaluatorIds.length} {elsewhere ? "check" : "evaluator"}{form.evaluatorIds.length === 1 ? "" : "s"} selected
         </span>
         <Button size="sm" variant="ghost" onClick={onCancel} disabled={saving}>Cancel</Button>
         <Button size="sm" variant="outline" disabled={!canSave || saving} onClick={onSave}>
@@ -575,11 +593,11 @@ function EvaluatorRows({
               tabIndex={0}
               onClick={() => toggle(i)}
               onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(i); } }}
-              className="grid cursor-pointer grid-cols-[14px_220px_minmax(0,1fr)_330px] items-center gap-3.5 px-3.5 py-2.5 hover:bg-accent/30"
+              className="grid cursor-pointer grid-cols-[14px_minmax(0,220px)_minmax(80px,1fr)_minmax(110px,330px)] items-center gap-3.5 @max-lg:grid-cols-[14px_minmax(0,1fr)_110px] px-3.5 py-2.5 hover:bg-accent/30"
             >
               {isOpen ? <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" /> : <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" />}
               <span className="truncate font-mono text-xs font-medium">{evaluatorShortName(s.evaluator)}</span>
-              <span className="truncate text-[13px] text-muted-foreground">{evaluatorVerdict(s)}</span>
+              <span className="truncate text-[13px] text-muted-foreground @max-lg:hidden">{evaluatorVerdict(s)}</span>
               <div className="flex min-w-0 items-center gap-2">
                 <div className="h-[5px] flex-1 overflow-hidden rounded-full bg-muted">
                   <div className="h-full rounded-full" style={{ width: `${widthPct}%`, backgroundColor: color }} />
@@ -588,8 +606,8 @@ function EvaluatorRows({
               </div>
             </div>
             {isOpen && (
-              <div className="flex flex-col gap-2.5 pb-3.5 pl-[42px] pr-[42px]">
-                <EvaluatorExplanation text={s.explanation ?? "No reasoning was returned for this evaluator."} />
+              <div className="flex flex-col gap-2.5 pb-3.5 pl-[42px] pr-[42px] @max-lg:px-3.5">
+                <EvaluatorExplanation text={s.explanation ?? (elsewhere ? "No reason was given." : "No reasoning was returned for this evaluator.")} />
                 <div className="flex items-center gap-3.5 text-[12px] text-primary">
                   <button
                     type="button"
@@ -615,7 +633,7 @@ function EvaluatorRows({
       })}
       {footer && scores.length > 0 && (
         <div className="flex items-center border-t px-3.5 py-2 text-[12px] text-muted-foreground">
-          <span>{elsewhere ? "Lowest" : "Average"} {overall === null ? "—" : overall.toFixed(2)} · pass threshold {passThreshold.toFixed(2)}</span>
+          <span>{elsewhere ? "Lowest" : "Average"} {overall === null ? "—" : overall.toFixed(2)} · {elsewhere ? "passes from" : "pass threshold"} {passThreshold.toFixed(2)}</span>
           <button
             type="button"
             className="ml-auto text-primary hover:underline"
@@ -722,15 +740,15 @@ function EarlierRunsList({
             <button
               type="button"
               onClick={() => onToggleRun(run.batch_evaluation_id)}
-              className="grid w-full grid-cols-[14px_76px_130px_48px_minmax(0,1fr)_44px] items-center gap-3 px-3 py-2 text-left hover:bg-accent/40"
+              className="grid w-full grid-cols-[14px_76px_130px_48px_minmax(0,1fr)_44px] items-center gap-3 @max-lg:grid-cols-[14px_76px_minmax(0,1fr)_44px] px-3 py-2 text-left hover:bg-accent/40"
             >
               {isOpen ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
               <StatusPill label={label} variant={variant} pulse={isRunning} />
               <span className="truncate text-[11.5px] text-muted-foreground">
                 {run.created_at ? formatRelativeDateTime(run.created_at, timezone) : "—"}
               </span>
-              <span className="truncate text-[11.5px] text-muted-foreground">{formatDuration(run.created_at, run.updated_at) ?? "—"}</span>
-              <span className="truncate text-[12.5px] text-muted-foreground">{summary}</span>
+              <span className="truncate text-[11.5px] text-muted-foreground @max-lg:hidden">{formatDuration(run.created_at, run.updated_at) ?? "—"}</span>
+              <span className="truncate text-[12.5px] text-muted-foreground @max-lg:hidden">{summary}</span>
               <span className="truncate text-right font-mono text-xs text-muted-foreground">{score === null ? "—" : score.toFixed(2)}</span>
             </button>
             {isOpen && (
@@ -917,7 +935,7 @@ function TestCaseRow({
   const earlierCount = history ? history.items.filter((r) => r.batch_evaluation_id !== tc.last_batch_evaluation_id).length : null;
 
   const actions = (
-    <div className="ml-auto flex items-center gap-3 text-[11.5px]">
+    <div className="ml-auto flex flex-wrap items-center gap-3 text-[11.5px]">
       {runState?.sessionId && onOpenSession && (
         <button type="button" className="text-primary hover:underline" onClick={() => onOpenSession(runState.sessionId!)}>Open session</button>
       )}
@@ -956,7 +974,7 @@ function TestCaseRow({
           </div>
           <div className="truncate text-[11px] text-muted-foreground">{tc.prompt}</div>
         </TableCell>
-        <TableCell className="truncate text-xs text-muted-foreground">
+        <TableCell className={`truncate text-xs text-muted-foreground ${NARROW_HIDDEN}`}>
           {hasPartialErrors(runState) ? (
             <span className="inline-flex items-center gap-1 text-warning" title={elsewhere ? runState!.errors![0] : `Only ${runState!.scores.length} of ${tc.evaluator_ids.length} evaluators returned a score`}>
               <AlertTriangle className="h-3 w-3" />
@@ -964,7 +982,7 @@ function TestCaseRow({
             </span>
           ) : tc.evaluator_ids.length}
         </TableCell>
-        <TableCell className={`truncate text-xs ${resultStatus === "running" ? "text-primary" : "text-muted-foreground"}`}>
+        <TableCell className={`truncate text-xs ${resultStatus === "running" ? "text-primary" : "text-muted-foreground"} ${NARROW_HIDDEN}`}>
           {resultStatus === "running" ? `${formatStartedAgo(tc.last_run_at)} · ${phase}`
             : tc.last_run_at ? formatRelativeDateTime(tc.last_run_at, timezone)
             : "Never run"}
@@ -995,7 +1013,7 @@ function TestCaseRow({
           <TableCell />
           <TableCell colSpan={5} className="space-y-4 pb-4">
             <div className="flex flex-col rounded-md border">
-              <div className="flex items-center gap-3 border-b px-3.5 py-2.5">
+              <div className="flex flex-wrap items-center gap-3 border-b px-3.5 py-2.5">
                 {tc.last_batch_evaluation_id ? (
                   <>
                     <span className="font-mono text-[9.5px] uppercase tracking-wide text-muted-foreground">Latest run</span>
@@ -1013,7 +1031,7 @@ function TestCaseRow({
                 {actions}
               </div>
               {!tc.last_batch_evaluation_id ? (
-                <p className="p-3.5 text-xs text-muted-foreground italic">Pick evaluators and run it to see results here.</p>
+                <p className="p-3.5 text-xs text-muted-foreground italic">{elsewhere ? "Run it to see results here." : "Pick evaluators and run it to see results here."}</p>
               ) : runState?.error ? (
                 <p className="whitespace-normal p-3.5 text-xs text-destructive">{runState.error}</p>
               ) : runState === undefined || runState.loading ? (
@@ -1038,7 +1056,7 @@ function TestCaseRow({
               ) : (
                 <div className="flex flex-col">
                   {hasPartialErrors(runState) && (
-                    <div className="flex items-start gap-2 border-b border-warning/40 bg-warning-bg/40 px-3.5 py-2.5">
+                    <div className="flex items-start gap-2 whitespace-normal border-b border-warning/40 bg-warning-bg/40 px-3.5 py-2.5">
                       <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
                       <div className="flex flex-col gap-0.5">
                         <span className="text-[12.5px] font-medium">
@@ -1574,7 +1592,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
         </div>
         <p className="text-[12.5px] text-muted-foreground">
           {elsewhere
-            ? `A test case is a question for this agent and what makes an answer to it good. Each run asks the agent for real, and ${elsewhere} scores the answer.`
+            ? "A test case is a question for this agent and what makes an answer to it good. Each run asks the agent for real and judges its answer."
             : "Prompts run against this agent and scored by AgentCore evaluators."}
         </p>
       </CardHeader>
@@ -1598,30 +1616,30 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
           <div className="flex flex-col gap-3 py-6 text-center">
             <p className="text-sm text-muted-foreground">No test cases yet.</p>
             <ol className="mx-auto flex max-w-sm flex-col gap-1.5 text-left text-xs text-muted-foreground">
-              <li>1. Write a prompt you expect the agent to handle well.</li>
-              <li>2. Pick evaluators, or start from a preset.</li>
+              <li>1. Write a {elsewhere ? "question" : "prompt"} you expect the agent to handle well.</li>
+              <li>{elsewhere ? "2. Say what the right answer is, and pick what to check." : "2. Pick evaluators, or start from a preset."}</li>
               <li>3. Run it now, or re-run all tests after each deploy.</li>
             </ol>
           </div>
         )}
 
         {!loading && testCases.length > 0 && (
-          <div className="rounded-md border overflow-hidden">
-            <Table className="min-w-[560px] table-fixed">
+          <div className="@container rounded-md border overflow-hidden">
+            <Table className="table-fixed">
               <colgroup>
                 <col style={{ width: 16 }} />
                 <col />
-                <col style={{ width: 84 }} />
-                <col style={{ width: 110 }} />
+                <col className="w-[84px] @max-lg:w-0" />
+                <col className="w-[110px] @max-lg:w-0" />
                 <col style={{ width: 56 }} />
-                <col style={{ width: 92 }} />
+                <col style={{ width: 114 }} />
               </colgroup>
               <TableHeader>
                 <TableRow className="bg-card hover:bg-card">
                   <TableHead />
                   <TableHead>Test case</TableHead>
-                  <TableHead>Evaluators</TableHead>
-                  <TableHead>Last run</TableHead>
+                  <TableHead className={NARROW_HIDDEN}>{elsewhere ? "Checks" : "Evaluators"}</TableHead>
+                  <TableHead className={NARROW_HIDDEN}>Last run</TableHead>
                   <TableHead>Score</TableHead>
                   <TableHead className="text-right">Result</TableHead>
                 </TableRow>
@@ -1684,7 +1702,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
         {!loading && testCases.length > 0 && (
           <p className="text-[12px] text-muted-foreground">
             {elsewhere
-              ? "Passed: every score reached the test case's threshold. Failed: at least one stayed below. Couldn't score: nobody could judge the answer, so it counts as neither. Click a row to read the judge's reasons and to say what you think."
+              ? "Passed: every check scored high enough. Failed: at least one didn't. Couldn't score: nobody could judge the answer, so it counts as neither. Click a row to read the judge's reasons and to say what you think."
               : "Scores of 0.70 or higher pass by default. Click a row for evaluator details and run history."}
           </p>
         )}
