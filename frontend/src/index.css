@@ -28,6 +28,8 @@
     --color-accent: var(--accent);
     --color-accent-foreground: var(--accent-foreground);
     --color-destructive: var(--destructive);
+    /* Modified by cloudsnacks (FORK_PATCHES.md): three badges use this colour, which was never defined. */
+    --color-destructive-foreground: var(--destructive-foreground);
     --color-border: var(--border);
     --color-input: var(--input);
     --color-input-bg: var(--input-bg);
@@ -75,6 +77,7 @@
     --accent: #eff6ff;
     --accent-foreground: #18181b;
     --destructive: #dc2626;
+    --destructive-foreground: #ffffff;
     --border: #e4e4e7;
     --input: #e4e4e7;
     --input-bg: #ffffff;
@@ -118,6 +121,7 @@
     --accent: #3f3f46;
     --accent-foreground: #e4e4e7;
     --destructive: #f87171;
+    --destructive-foreground: #450a0a;
     --border: #44444c;
     --input: #44444c;
     --input-bg: #292930;
