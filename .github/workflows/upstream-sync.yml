@@ -1,0 +1,57 @@
+# Offers what is new in awslabs/loom as a pull request, and tests it. It never merges one. See "Syncing with upstream" in
+# FORK_PATCHES.md.
+name: Upstream sync
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: upstream-sync
+
+jobs:
+  # Runs no code of upstream's, since its token can write.
+  offer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      head: ${{ steps.offer.outputs.head }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - id: offer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/upstream-sync.sh
+
+  tests:
+    needs: offer
+    if: needs.offer.outputs.head
+    uses: ./.github/workflows/tests.yml
+    with:
+      ref: ${{ needs.offer.outputs.head }}
+
+  # A pull request that a workflow opened starts no other workflow, so the outcome is written on its commit.
+  report:
+    needs: [offer, tests]
+    if: always() && needs.offer.outputs.head
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ needs.offer.outputs.head }}
+          STATE: ${{ needs.tests.result == 'success' && 'success' || 'failure' }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f context=tests -f state="$STATE" \
+            -f description="Loom's tests on the merge" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

@@ -19,16 +19,23 @@ pinned commit. The design is `docs/design/0001-kattle.md` in that repository.
 
 ## Syncing with upstream
 
-`.github/workflows/upstream-sync.yml` runs every Monday. It merges `awslabs/loom` `main` into a
-`sync/<date>` branch and opens a pull request. If the merge conflicts, it opens an issue
-instead, and an agent session resolves the conflicts on that branch. A person merges every
-sync. We merge, never rebase.
+`.github/workflows/upstream-sync.yml` runs every Monday, and by hand. When `awslabs/loom` `main` has something new, it
+merges that into a branch `sync/<date>`, opens a pull request and runs Loom's tests on it. The outcome is the commit's
+status `tests`. If the merge conflicts, the pull request has upstream's commit as it is and names the files, and the run
+fails: merge `main` into that branch and resolve them there. While a pull request from a `sync/` branch is open, no other
+is offered.
+
+A person merges every sync, with a merge commit. We never rebase or squash one: upstream's history would be lost, and the
+next sync would meet the same changes again.
+
+GitHub stops a schedule after 60 days without activity in the repository. The workflow's page then has a button to start it again.
 
 ## Patched upstream files
 
 | File | Why | Offered upstream |
 |---|---|---|
 | `NOTICE` | Adds the cloudsnacks line for this fork | n/a |
+| `.gitignore` | `.github/` is not ignored: the fork has workflows there (`tests.yml`, `upstream-sync.yml`) | n/a |
 | `backend/app/models/agent.py` | `backend` and `backend_ref` columns: which backend an agent runs on, and its reference there | Yes, with `app/backends/` |
 | `backend/app/db.py` | The two columns in `_migrate_add_columns`, so existing databases get them (`backend` defaults to `agentcore`). `init_db` writes the tag profiles named in `LOOM_TAG_PROFILES` (`services/tag_profiles_config.py`) and seeds the demo profiles only when none are named | Yes, with `app/backends/` |
 | `backend/app/db.py` | On Postgres, a column is added with a lock timeout of one second and tried again, so a new version that starts while an older one serves can't stop both. Tests in `backend/tests/test_postgres_migration.py`; `test_rds.py` leaves the timeout's statement out of what it checks | Yes, on its own |
