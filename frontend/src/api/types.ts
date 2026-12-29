@@ -1570,6 +1570,16 @@ export interface EvaluatorInfo {
   group: string;
 }
 
+/** Modified by cloudsnacks (FORK_PATCHES.md): who scores an agent's test cases, and what to know before a run. */
+export interface EvaluationSetup {
+  scored_by: string;
+  /** Whether a test case can say which tools the agent should use, and the names to choose from (empty: any). */
+  checks_tools: boolean;
+  tools: string[];
+  /** What a person has to agree to before a run starts. */
+  before_run: string | null;
+}
+
 /** How a test case's runs are scored: on-demand Evaluate calls, or one batch evaluation job. */
 export type EvaluationMode = "on_demand" | "batch";
 
@@ -1578,6 +1588,7 @@ export interface EvaluationTestCaseRequest {
   prompt: string;
   expected_response?: string | null;
   evaluator_ids: string[];
+  expected_tools?: string[];
   pass_threshold: number;
   model_id?: string | null;
   evaluation_mode?: EvaluationMode;
@@ -1590,6 +1601,7 @@ export interface EvaluationTestCase {
   prompt: string;
   expected_response: string | null;
   evaluator_ids: string[];
+  expected_tools: string[];
   pass_threshold: number;
   model_id: string | null;
   evaluation_mode: EvaluationMode;

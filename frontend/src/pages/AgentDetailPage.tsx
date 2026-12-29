@@ -76,6 +76,7 @@ export function AgentDetailPage({
   const [agentBackend, setAgentBackend] = useState<AgentBackendInfo | null>(null);
   useEffect(() => { getAgentBackend(agent.id).then(setAgentBackend).catch(() => setAgentBackend(null)); }, [agent.id]);
   const evaluationsUnavailable = unavailableReason(agentBackend, "evaluations");
+  const scoresLiveTraffic = !unavailableReason(agentBackend, "online_evaluations");
   const onAgentCore = agent.source !== "backend";
   const [evalOverviewLoading, setEvalOverviewLoading] = useState(true);
   const [editingDescription, setEditingDescription] = useState(false);
@@ -476,6 +477,8 @@ export function AgentDetailPage({
             agentName={agent.name ?? agent.runtime_id}
             region={agent.region}
             runtimeId={agent.runtime_id}
+            elsewhere={agentBackend && agentBackend.kind !== "agentcore" ? agentBackend.display_name : null}
+            allowedModels={agent.allowed_model_ids}
             sessions={sessions}
             onRunStarted={loadEvalOverview}
             onFailingCountChange={setFailingCount}
@@ -485,7 +488,7 @@ export function AgentDetailPage({
             onFormOpenChange={setEvalFormOpen}
             onOpenSession={onSelectSession}
           />
-          {!evalFormOpen && (
+          {!evalFormOpen && scoresLiveTraffic && (
             <LiveTrafficScores agentId={agent.id} source={evalOverview?.online[0] ?? null} loading={evalOverviewLoading} />
           )}
         </div>
@@ -495,6 +498,7 @@ export function AgentDetailPage({
             runtimeId={agent.runtime_id}
             summary={testCaseSummary}
             onlineSource={evalOverview?.online[0] ?? null}
+            liveTraffic={scoresLiveTraffic}
             onRefresh={loadEvalOverview}
             refreshing={evalOverviewLoading}
           />

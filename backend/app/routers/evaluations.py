@@ -20,8 +20,9 @@ import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from dataclasses import asdict
 from uuid import uuid4
-from typing import Callable, List, Literal, NamedTuple, Optional
+from typing import Any, Callable, List, Literal, NamedTuple, Optional
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -33,7 +34,7 @@ from app.db import get_db, SessionLocal
 from app.dependencies.auth import UserInfo, require_scopes
 from app.models.agent import Agent
 from app.models.evaluation import (
-    DEFAULT_EVALUATION_MODE, DEFAULT_PASS_THRESHOLD, EVALUATION_MODE_BATCH,
+    DEFAULT_EVALUATION_MODE, DEFAULT_PASS_THRESHOLD, EVALUATION_MODE_BATCH, EVALUATION_MODE_ON_DEMAND,
     EvaluationRun, EvaluationTestCase,
 )
 from app.models.invocation import Invocation
@@ -42,8 +43,12 @@ from app.routers.agents import derive_log_group
 from app.routers.utils import assert_trace_session_readable, get_agent_or_404, readable_session_ids
 from app.services import evaluations as evals
 # Modified by cloudsnacks (FORK_PATCHES.md): test cases invoke the agent
-# through its backend (app.backends).
-from app.backends import AgentBackend, BackendRef, InvokeRequest, backend_for
+# through its backend (app.backends), and an agent on a backend other than
+# AgentCore is evaluated by that backend (app.backends.evaluations).
+from app.backends import AgentBackend, BackendError, BackendRef, InvokeRequest, backend_for
+from app.backends.evaluations import (
+    EvaluationCaller, evaluated_elsewhere, evaluation_backend_for, start_runs, stop_runs,
+)
 from app.services.cognito import get_cognito_token
 from app.services.otel import fetch_otel_events, parse_otel_trace_detail
 from app.services.redaction import caller_error_detail, public_aws_error
@@ -151,6 +156,14 @@ class EvaluatorInfo(BaseModel):
     group: str
 
 
+class EvaluationSetup(BaseModel):
+    """What the tab needs to know about whoever evaluates this agent."""
+    scored_by: str
+    checks_tools: bool = False
+    tools: List[str] = []
+    before_run: Optional[str] = None
+
+
 class TestCaseRequest(BaseModel):
     """Create/update body for a saved test case."""
     name: str = Field(..., min_length=1, max_length=200)
@@ -160,6 +173,7 @@ class TestCaseRequest(BaseModel):
     pass_threshold: float = Field(DEFAULT_PASS_THRESHOLD, ge=0.0, le=1.0)
     model_id: Optional[str] = None
     evaluation_mode: Literal["on_demand", "batch"] = DEFAULT_EVALUATION_MODE
+    expected_tools: List[str] = Field(default_factory=list, max_length=50)
 
     @model_validator(mode="after")
     def _batch_evaluator_limit(self) -> "TestCaseRequest":
@@ -176,6 +190,7 @@ class TestCaseResponse(BaseModel):
     prompt: str
     expected_response: Optional[str]
     evaluator_ids: List[str]
+    expected_tools: List[str] = []
     pass_threshold: float
     model_id: Optional[str]
     evaluation_mode: str
@@ -285,7 +300,7 @@ def get_agent_evaluations(
     """List the online configs and batch runs that evaluate this agent."""
     agent = get_agent_or_404(agent_id, db, user)
     target = _agent_target(agent)
-    if not target.log_groups:
+    if evaluated_elsewhere(agent) or not target.log_groups:
         return EvaluationOverviewResponse(online=[], batch=[])
     try:
         sources = evals.discover_sources(target, agent.region)
@@ -311,7 +326,7 @@ def get_evaluation_results(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid source id")
     agent = get_agent_or_404(agent_id, db, user)
     target = _agent_target(agent)
-    if not target.log_groups:
+    if evaluated_elsewhere(agent) or not target.log_groups:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NOT_FOUND)
     try:
         location = evals.resolve_results_location(source_type, source_id, target, agent.region)
@@ -351,6 +366,8 @@ def get_evaluated_exchange(
     if not _TRACE_ID_RE.match(trace_id):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid trace id")
     agent = get_agent_or_404(agent_id, db, user)
+    if evaluated_elsewhere(agent):
+        return EvaluatedExchangeResponse(prompt=None, answer=None)
     for log_group in sorted(_agent_target(agent).log_groups):
         events = fetch_otel_events(log_group=log_group, region=agent.region, filter_pattern=f'"{trace_id}"')
         if events:
@@ -400,6 +417,52 @@ def _model_not_allowed(model_id: str | None, allowed_model_ids: list[str]) -> st
     return None
 
 
+def _from_backend(agent: Agent, method: str) -> Any:
+    """What the agent's backend says; 502 when it can't, None when it doesn't have the method."""
+    backend, ref = evaluation_backend_for(agent)
+    asked = getattr(backend, method, None)
+    try:
+        return asked(ref) if asked else None
+    except Exception as exc:
+        logger.warning("Backend %s failed at %s: %s", backend.kind, method, exc)
+        reason = str(exc) if isinstance(exc, BackendError) else "it did not answer as expected"
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail=f"{backend.display_name}: {reason}") from exc
+
+
+def _check_for_backend(agent: Agent, request: TestCaseRequest) -> None:
+    """Refuse a test case that whoever evaluates the agent couldn't score as it is written."""
+    if not evaluated_elsewhere(agent):
+        if request.expected_tools:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Expected tools are not checked for agents on AgentCore")
+        return
+    offered = {e.id for e in _from_backend(agent, "evaluators")}
+    if unknown := [i for i in request.evaluator_ids if i not in offered]:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"There is no evaluator {json.dumps(unknown[0][:60])}. It can be: {', '.join(sorted(offered)) or 'nothing at the moment'}.",
+        )
+    request.evaluation_mode = EVALUATION_MODE_ON_DEMAND
+
+
+@router.get("/{agent_id}/evaluations/setup", response_model=EvaluationSetup)
+def get_evaluation_setup(
+    agent_id: int,
+    user: UserInfo = Depends(require_scopes("agent:read")),
+    db: Session = Depends(get_db),
+) -> EvaluationSetup:
+    """Who scores this agent's test cases, and what a person should know before a run."""
+    agent = get_agent_or_404(agent_id, db, user)
+    if not evaluated_elsewhere(agent):
+        return EvaluationSetup(scored_by="AgentCore")
+    backend, _ = evaluation_backend_for(agent)
+    return EvaluationSetup(
+        scored_by=backend.display_name,
+        checks_tools=True,
+        tools=list(_from_backend(agent, "tools") or ()),
+        before_run=_from_backend(agent, "before_run") or None,
+    )
+
+
 @router.get("/{agent_id}/evaluations/evaluators", response_model=List[EvaluatorInfo])
 def list_evaluators(
     agent_id: int,
@@ -408,6 +471,8 @@ def list_evaluators(
 ) -> List[EvaluatorInfo]:
     """Evaluators available to pick for a test case (built-in + any custom)."""
     agent = get_agent_or_404(agent_id, db, user)
+    if evaluated_elsewhere(agent):
+        return [EvaluatorInfo(type=None, **asdict(e)) for e in _from_backend(agent, "evaluators")]
     try:
         return [EvaluatorInfo(**e) for e in evals.list_evaluators(agent.region)]
     except (ClientError, BotoCoreError) as exc:
@@ -437,6 +502,7 @@ def create_test_case(
     agent = get_agent_or_404(agent_id, db, user)
     if (refused := _model_not_allowed(request.model_id, agent.get_allowed_model_ids())):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=refused)
+    _check_for_backend(agent, request)
     tc = EvaluationTestCase(
         agent_id=agent_id,
         name=request.name.strip(),
@@ -447,6 +513,7 @@ def create_test_case(
         evaluation_mode=request.evaluation_mode,
     )
     tc.set_evaluator_ids(request.evaluator_ids)
+    tc.set_expected_tools(request.expected_tools)
     db.add(tc)
     db.commit()
     db.refresh(tc)
@@ -465,6 +532,7 @@ def update_test_case(
     agent = get_agent_or_404(agent_id, db, user)
     if (refused := _model_not_allowed(request.model_id, agent.get_allowed_model_ids())):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=refused)
+    _check_for_backend(agent, request)
     tc = _get_test_case_or_404(agent_id, test_case_id, db)
     tc.name = request.name.strip()
     tc.prompt = request.prompt
@@ -473,6 +541,7 @@ def update_test_case(
     tc.model_id = request.model_id or None
     tc.evaluation_mode = request.evaluation_mode
     tc.set_evaluator_ids(request.evaluator_ids)
+    tc.set_expected_tools(request.expected_tools)
     db.commit()
     db.refresh(tc)
     return _test_case_to_response(tc)
@@ -497,10 +566,13 @@ def delete_test_case(
     agent = get_agent_or_404(agent_id, db, user)
     tc = _get_test_case_or_404(agent_id, test_case_id, db)
     run_ids = {r.id for r in tc.runs}
+    unfinished = [r.id for r in tc.runs if r.status in _RUN_IN_PROGRESS]
     jobs = _unreferenced_batch_jobs(db, agent_id, {j for r in tc.runs for j in r.get_batch_job_ids()},
                                     excluding_run_ids=run_ids)
     db.delete(tc)
     db.commit()
+    if unfinished and evaluated_elsewhere(agent):
+        stop_runs(agent, unfinished)
     if jobs:
         background_tasks.add_task(evals.delete_batch_jobs, jobs, agent.region)
 
@@ -1069,6 +1141,14 @@ def _start_run(db: Session, tc: EvaluationTestCase, session_id: str) -> "Evaluat
     return run
 
 
+def _run_on_backend(db: Session, agent: Agent, tc: EvaluationTestCase, session_id: str,
+                    caller: EvaluationCaller) -> RunTestCaseResponse:
+    evaluation_backend_for(agent)
+    run = _start_run(db, tc, session_id)
+    start_runs(db, agent, [(run, tc)], caller)
+    return RunTestCaseResponse(batch_evaluation_id=str(run.id), status=run.status, agent_response=None)
+
+
 @router.post("/{agent_id}/evaluations/test-cases/run-all", response_model=RunAllResponse)
 def run_all_test_cases(
     agent_id: int,
@@ -1087,10 +1167,19 @@ def run_all_test_cases(
     agent = get_agent_or_404(agent_id, db, user)
     if not agent.arn or not agent.runtime_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Agent has no runtime to invoke yet")
+    if evaluated_elsewhere(agent):
+        evaluation_backend_for(agent)
     access_token = _resolve_access_token(agent, request)
 
     test_cases = db.query(EvaluationTestCase).filter(EvaluationTestCase.agent_id == agent_id).order_by(
         EvaluationTestCase.created_at.asc()).all()
+    if evaluated_elsewhere(agent):
+        runs = [(_start_run(db, tc, str(uuid4())), tc) for tc in test_cases]
+        if runs:
+            start_runs(db, agent, runs, EvaluationCaller(user, access_token))
+        return RunAllResponse(batch_jobs=0, runs=[
+            RunAllEntry(test_case_id=tc.id, batch_evaluation_id=str(run.id), evaluation_mode=run.evaluation_mode)
+            for run, tc in runs])
     entries: list[RunAllEntry] = []
     on_demand: list[tuple] = []
     batch_items: list[tuple[int, str | None]] = []
@@ -1132,6 +1221,9 @@ def run_test_case(
     # Resolved here, not in the background task: it depends on this request's
     # own headers/context, which won't exist anymore once this returns.
     access_token = _resolve_access_token(agent, request)
+
+    if evaluated_elsewhere(agent):
+        return _run_on_backend(db, agent, tc, str(uuid4()), EvaluationCaller(user, access_token))
 
     session_id = str(uuid4())
     run = _start_run(db, tc, session_id)
@@ -1188,6 +1280,15 @@ def rescore_test_case(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This test case has no prior run to rescore")
     if not agent.runtime_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Agent has no runtime")
+
+    if evaluated_elsewhere(agent):
+        answered = db.query(Invocation).filter(
+            Invocation.session_id == last_run.session_id, Invocation.response_text.isnot(None)).first()
+        if last_run.status in _RUN_IN_PROGRESS:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This test case is still running")
+        if answered is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="There is no answer to score. Run the test case again")
+        return _run_on_backend(db, agent, tc, last_run.session_id, EvaluationCaller(user))
 
     run = _start_run(db, tc, last_run.session_id)
 
@@ -1261,6 +1362,10 @@ def stop_test_case_run(
     run.set_errors([f"Stopped by {user.username}."])
     run.updated_at = datetime.utcnow()
     db.commit()
+
+    if evaluated_elsewhere(agent):
+        stop_runs(agent, [run.id])
+        db.refresh(run)
 
     still_wanted: set[str] = set()
     others = db.query(EvaluationRun).join(EvaluationTestCase).filter(

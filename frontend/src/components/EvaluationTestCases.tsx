@@ -12,9 +12,10 @@ import { StatusPill } from "@/components/StatusPill";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useTimezone } from "@/contexts/TimezoneContext";
 import { formatRelativeDateTime } from "@/lib/format";
-import { evaluatorShortName, scoreVariant, formatScore, averageScore, classifyResult, hasPartialErrors, cloudWatchLogGroupUrl, agentLogGroupName, runPhaseLabel, RUNNING_STATUSES, type ResultStatus } from "@/lib/evaluations";
+import { evaluatorShortName, scoreVariant, formatScore, decidingScore, classifyResult, hasPartialErrors, cloudWatchLogGroupUrl, agentLogGroupName, runPhaseLabel, RUNNING_STATUSES, type ResultStatus } from "@/lib/evaluations";
 import { fetchModels } from "@/api/agents";
 import {
+  getEvaluationSetup,
   listEvaluators,
   listTestCases,
   createTestCase,
@@ -28,7 +29,7 @@ import {
   listTestCaseRuns,
   getTestCaseRun,
 } from "@/api/evaluations";
-import type { EvaluatorInfo, EvaluationMode, EvaluationTestCase, EvaluationTestCaseRequest, TestCaseScoreDetail, ModelOption, SessionResponse, TestCaseRunSummary as ApiTestCaseRunSummary } from "@/api/types";
+import type { EvaluatorInfo, EvaluationMode, EvaluationSetup, EvaluationTestCase, EvaluationTestCaseRequest, TestCaseScoreDetail, ModelOption, SessionResponse, TestCaseRunSummary as ApiTestCaseRunSummary } from "@/api/types";
 
 /** Author and run evaluations (on-demand or batch) for one agent, and review the latest
  * result per test case.
@@ -54,6 +55,10 @@ interface EvaluationTestCasesProps {
   agentName: string;
   region: string;
   runtimeId: string | null;
+  /** Modified by cloudsnacks (FORK_PATCHES.md): the name of the backend that evaluates the agent; null for AgentCore. */
+  elsewhere: string | null;
+  /** The models an agent on another backend may use. */
+  allowedModels: string[];
   sessions: SessionResponse[];
   onRunStarted?: () => void;
   /** Count of test cases whose latest run failed — bubbled up for the tab's "N failing" badge. */
@@ -98,6 +103,7 @@ interface FormState {
   prompt: string;
   expectedResponse: string;
   evaluatorIds: string[];
+  expectedTools: string[];
   passThreshold: string;
   modelId: string;
   evaluationMode: EvaluationMode;
@@ -123,7 +129,7 @@ function formatStartedAgo(startIso: string | null | undefined): string {
   return `Started ${minutes}m ago`;
 }
 
-const EMPTY_FORM: FormState = { id: null, name: "", prompt: "", expectedResponse: "", evaluatorIds: [], passThreshold: "0.70", modelId: "", evaluationMode: "batch" };
+const EMPTY_FORM: FormState = { id: null, name: "", prompt: "", expectedResponse: "", evaluatorIds: [], expectedTools: [], passThreshold: "0.70", modelId: "", evaluationMode: "batch" };
 const PRESETS: Record<string, string[]> = {
   Quality: ["Builtin.Correctness", "Builtin.Faithfulness", "Builtin.Helpfulness", "Builtin.ResponseRelevance"],
   Safety: ["Builtin.Refusal", "Builtin.Harmfulness", "Builtin.Stereotyping"],
@@ -132,19 +138,23 @@ const PRESETS: Record<string, string[]> = {
 
 function EvaluatorPicker({
   evaluators,
+  elsewhere,
   selected,
   onChange,
 }: {
   evaluators: EvaluatorInfo[];
+  elsewhere: string | null;
   selected: string[];
   onChange: (ids: string[]) => void;
 }) {
   const [search, setSearch] = useState("");
+  // Another backend's evaluators are known by their names; AgentCore's ids are names already.
+  const nameOf = (ev: EvaluatorInfo) => (elsewhere && ev.name) || evaluatorShortName(ev.id);
 
   const groups = useMemo(() => {
     const byGroup = new Map<string, EvaluatorInfo[]>();
     for (const ev of evaluators) {
-      if (search && !evaluatorShortName(ev.id).toLowerCase().includes(search.toLowerCase())) continue;
+      if (search && !nameOf(ev).toLowerCase().includes(search.toLowerCase())) continue;
       const list = byGroup.get(ev.group) ?? [];
       list.push(ev);
       byGroup.set(ev.group, list);
@@ -173,7 +183,7 @@ function EvaluatorPicker({
           className="h-7 pl-7 text-xs"
         />
       </div>
-      <div className="flex flex-col gap-1.5">
+      {!elsewhere && <div className="flex flex-col gap-1.5">
         <span className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Presets</span>
         <div className="flex flex-wrap gap-1.5">
           {Object.entries(PRESETS).map(([label, ids]) => (
@@ -187,7 +197,7 @@ function EvaluatorPicker({
             </button>
           ))}
         </div>
-      </div>
+      </div>}
       <div className="flex flex-col gap-3">
         {groups.map(([group, items]) => {
           const allOn = items.every((ev) => selected.includes(ev.id));
@@ -220,7 +230,7 @@ function EvaluatorPicker({
                         on ? "bg-primary text-primary-foreground" : "border hover:bg-accent"
                       }`}
                     >
-                      {on ? "✓ " : ""}{evaluatorShortName(ev.id)}
+                      {on ? "✓ " : ""}{nameOf(ev)}
                     </button>
                   );
                 })}
@@ -269,8 +279,54 @@ function RecentSessionPicker({ sessions, onSelect, onClose }: {
   );
 }
 
+/** The tools the agent should use: chosen from its own where the backend names them, else typed. */
+function ExpectedTools({ tools, value, onChange }: { tools: string[]; value: string[]; onChange: (tools: string[]) => void }) {
+  const [text, setText] = useState(value.join(", "));
+  const offered = Array.from(new Set([...tools, ...value]));
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center gap-1.5">
+        <label className="text-xs text-muted-foreground">Expected tools</label>
+        <span className="rounded border px-1 py-0 text-[9px] uppercase tracking-wide text-muted-foreground">Optional</span>
+      </div>
+      {tools.length > 0 ? (
+        <div className="flex flex-wrap gap-1.5">
+          {offered.map((tool) => {
+            const on = value.includes(tool);
+            return (
+              <button
+                key={tool}
+                type="button"
+                aria-pressed={on}
+                onClick={() => onChange(on ? value.filter((t) => t !== tool) : [...value, tool])}
+                className={`rounded-full px-2 py-0.5 font-mono text-[11px] ${on ? "bg-primary text-primary-foreground" : "border hover:bg-accent"}`}
+              >
+                {on ? "✓ " : ""}{tool}
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <Input
+          aria-label="Expected tools"
+          placeholder="search, read_file"
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            onChange(Array.from(new Set(e.target.value.split(",").map((t) => t.trim()).filter(Boolean))));
+          }}
+          className="font-mono text-sm"
+        />
+      )}
+      <span className="text-[11px] text-muted-foreground">Which tools the agent should use for this. With none, it isn't checked.</span>
+    </div>
+  );
+}
+
 function TestCaseForm({
   form,
+  elsewhere,
+  setup,
   evaluators,
   models,
   sessions,
@@ -281,6 +337,8 @@ function TestCaseForm({
   saving,
 }: {
   form: FormState;
+  elsewhere: string | null;
+  setup: EvaluationSetup | null;
   evaluators: EvaluatorInfo[];
   models: ModelOption[];
   sessions: SessionResponse[];
@@ -348,8 +406,11 @@ function TestCaseForm({
               rows={2}
               className="text-sm"
             />
-            <span className="text-[11px] text-muted-foreground">Adds a ground-truth score on top of the evaluators you pick.</span>
+            <span className="text-[11px] text-muted-foreground">{elsewhere ? "What a good answer says." : "Adds a ground-truth score on top of the evaluators you pick."}</span>
           </div>
+          {setup?.checks_tools && (
+            <ExpectedTools tools={setup.tools} value={form.expectedTools} onChange={(expectedTools) => onChange({ ...form, expectedTools })} />
+          )}
           <div className="flex items-end gap-3">
             <div className="flex flex-col gap-1 w-32">
               <label className="text-xs text-muted-foreground">Pass threshold</label>
@@ -375,7 +436,7 @@ function TestCaseForm({
                 </SelectContent>
               </Select>
             </div>
-            <div className="flex flex-col gap-1 w-36">
+            {!elsewhere && <div className="flex flex-col gap-1 w-36">
               <label className="text-xs text-muted-foreground">Evaluation</label>
               <Select value={form.evaluationMode} onValueChange={(v) => onChange({ ...form, evaluationMode: v as EvaluationMode })}>
                 <SelectTrigger className="w-full text-sm"><SelectValue /></SelectTrigger>
@@ -384,9 +445,9 @@ function TestCaseForm({
                   <SelectItem value="on_demand">{EVALUATION_MODE_LABELS.on_demand}</SelectItem>
                 </SelectContent>
               </Select>
-            </div>
+            </div>}
           </div>
-          {form.evaluationMode === "batch" && (
+          {!elsewhere && form.evaluationMode === "batch" && (
             <span className={`text-[11px] ${form.evaluatorIds.length > BATCH_MAX_EVALUATORS ? "text-destructive" : "text-muted-foreground"}`}>
               Each run starts one AgentCore batch evaluation job, which stays visible in the AWS console. Up to {BATCH_MAX_EVALUATORS} evaluators.
             </span>
@@ -394,11 +455,12 @@ function TestCaseForm({
         </div>
         <EvaluatorPicker
           evaluators={evaluators}
+          elsewhere={elsewhere}
           selected={form.evaluatorIds}
           onChange={(ids) => onChange({ ...form, evaluatorIds: ids })}
         />
       </CardContent>
-      <div className="flex items-center gap-2 px-6 pb-4">
+      <div className="flex flex-wrap items-center justify-end gap-2 px-6 pb-4">
         <span className="text-xs text-muted-foreground flex-1">
           {form.evaluatorIds.length} evaluator{form.evaluatorIds.length === 1 ? "" : "s"} selected
         </span>
@@ -455,6 +517,7 @@ function EvaluatorExplanation({ text }: { text: string }) {
  * expanding in place at the card's full width fits the same text in ~5. */
 function EvaluatorRows({
   scores,
+  elsewhere,
   passThreshold,
   sessionId,
   onOpenSession,
@@ -462,6 +525,7 @@ function EvaluatorRows({
   bordered = true,
 }: {
   scores: TestCaseScoreDetail[];
+  elsewhere: string | null;
   passThreshold: number;
   sessionId?: string | null;
   onOpenSession?: (sessionId: string) => void;
@@ -492,7 +556,7 @@ function EvaluatorRows({
   };
 
   const allOpen = scores.length > 0 && expanded.size === scores.length;
-  const overall = averageScore(scores);
+  const overall = decidingScore(scores, elsewhere !== null);
 
   return (
     <div className={`flex flex-col ${bordered ? "rounded-md border" : ""}`}>
@@ -548,7 +612,7 @@ function EvaluatorRows({
       })}
       {footer && scores.length > 0 && (
         <div className="flex items-center border-t px-3.5 py-2 text-[12px] text-muted-foreground">
-          <span>Average {overall === null ? "—" : overall.toFixed(2)} · pass threshold {passThreshold.toFixed(2)}</span>
+          <span>{elsewhere ? "Lowest" : "Average"} {overall === null ? "—" : overall.toFixed(2)} · pass threshold {passThreshold.toFixed(2)}</span>
           <button
             type="button"
             className="ml-auto text-primary hover:underline"
@@ -566,6 +630,7 @@ function EvaluatorRows({
  * own card above) — expanding a row reuses the same evaluator-rows list. */
 function EarlierRunsList({
   tc,
+  elsewhere,
   history,
   expandedRunId,
   onToggleRun,
@@ -573,6 +638,7 @@ function EarlierRunsList({
   onOpenSession,
 }: {
   tc: EvaluationTestCase;
+  elsewhere: string | null;
   history: RunHistoryState | undefined;
   expandedRunId: string | null;
   onToggleRun: (batchEvaluationId: string) => void;
@@ -604,14 +670,17 @@ function EarlierRunsList({
         // (PASS/FAIL/ERROR/RUNNING) — showing the raw backend status
         // ("IN_PROGRESS", "COMPLETED") here both breaks that consistency and
         // overflows this row's narrow fixed-width pill column.
-        const label = isRunning ? "RUNNING" : isStopped ? "STOPPED" : isError ? "ERROR" : run.status === "COMPLETED" ? "PASS" : "UNKNOWN";
-        const variant = isRunning ? "info" : isError ? "warning" : run.status === "COMPLETED" ? "success" : "neutral";
+        // The list has no scores, so for another backend it says no more than that there are some.
+        const isScored = elsewhere !== null && run.status === "COMPLETED";
+        const label = isRunning ? "RUNNING" : isStopped ? "STOPPED" : isScored ? "SCORED" : isError ? (elsewhere ? "NO SCORE" : "ERROR") : run.status === "COMPLETED" ? "PASS" : "UNKNOWN";
+        const variant = isRunning ? "info" : isScored ? "neutral" : isError ? "warning" : run.status === "COMPLETED" ? "success" : "neutral";
         const summary = isStopped
           ? (run.errors[0] ?? "Stopped")
+          : isScored ? (run.errors[0] ?? null)
           : isError
             ? `Couldn't score${run.errors[0] ? `: ${run.errors[0]}` : ""}`
             : null;
-        const score = runDetail && !runDetail.loading ? averageScore(runDetail.scores) : null;
+        const score = runDetail && !runDetail.loading ? decidingScore(runDetail.scores, elsewhere !== null) : null;
         return (
           <div key={run.batch_evaluation_id} className="rounded-md border">
             <button
@@ -641,6 +710,7 @@ function EarlierRunsList({
                 ) : (
                   <EvaluatorRows
                     scores={runDetail.scores}
+                    elsewhere={elsewhere}
                     passThreshold={tc.pass_threshold}
                     sessionId={runDetail.sessionId}
                     onOpenSession={onOpenSession}
@@ -657,12 +727,14 @@ function EarlierRunsList({
 
 function ErrorPanel({
   runState,
+  elsewhere,
   onRescore,
   rescoring,
   onOpenSession,
   logGroupUrl,
 }: {
   runState: RunState;
+  elsewhere: string | null;
   onRescore: () => void;
   rescoring: boolean;
   onOpenSession?: (sessionId: string) => void;
@@ -672,12 +744,13 @@ function ErrorPanel({
   const sessionId = runState.sessionId ?? null;
   const cause = runState.errors && runState.errors.length > 0
     ? runState.errors[0]
+    : elsewhere ? `${elsewhere} didn't say why.`
     : "AgentCore found no trace spans for this session. Spans can take up to 5 minutes to arrive, so this is usually fixed by scoring again.";
 
   return (
     <div className="flex flex-col gap-2.5 rounded-md border border-warning/40 bg-warning-bg/40 p-3">
       <div className="flex flex-col gap-0.5">
-        <span className="text-[13px] font-semibold">The run finished but couldn't be scored</span>
+        <span className="text-[13px] font-semibold">{elsewhere ? "Couldn't score. This counts neither as passed nor as failed." : "The run finished but couldn't be scored"}</span>
         <p className="whitespace-normal text-xs leading-relaxed text-muted-foreground">{cause}</p>
       </div>
       {sessionId && (
@@ -738,6 +811,7 @@ function ErrorPanel({
 
 function TestCaseRow({
   tc,
+  elsewhere,
   expanded,
   onToggle,
   onEdit,
@@ -758,6 +832,7 @@ function TestCaseRow({
   logGroupUrl,
 }: {
   tc: EvaluationTestCase;
+  elsewhere: string | null;
   expanded: boolean;
   onToggle: () => void;
   onEdit: () => void;
@@ -778,14 +853,15 @@ function TestCaseRow({
   logGroupUrl: string | null;
 }) {
   const { timezone } = useTimezone();
-  const overall = runState ? averageScore(runState.scores) : null;
-  const resultStatus = classifyResult(!!tc.last_batch_evaluation_id, runState?.loading ? undefined : runState, tc.pass_threshold);
+  const overall = runState ? decidingScore(runState.scores, elsewhere !== null) : null;
+  const resultStatus = classifyResult(!!tc.last_batch_evaluation_id, runState?.loading ? undefined : runState, tc.pass_threshold, elsewhere !== null);
   const resultLabel = resultStatus === "pass" ? "PASS"
     : resultStatus === "fail" ? "FAIL"
-    : resultStatus === "error" ? "ERROR"
+    : resultStatus === "error" ? (elsewhere ? "NO SCORE" : "ERROR")
     : resultStatus === "running" ? "RUNNING"
     : resultStatus === "stopped" ? "STOPPED"
     : "NOT RUN";
+  const phase = elsewhere && runState?.status === "PENDING" ? "Waiting its turn" : runPhaseLabel(runState?.status ?? null);
   const resultVariant = resultStatus === "pass" ? "success"
     : resultStatus === "fail" ? "destructive"
     : resultStatus === "error" ? "warning"
@@ -832,14 +908,14 @@ function TestCaseRow({
         </TableCell>
         <TableCell className="truncate text-xs text-muted-foreground">
           {hasPartialErrors(runState) ? (
-            <span className="inline-flex items-center gap-1 text-warning" title={`Only ${runState!.scores.length} of ${tc.evaluator_ids.length} evaluators returned a score`}>
+            <span className="inline-flex items-center gap-1 text-warning" title={elsewhere ? runState!.errors![0] : `Only ${runState!.scores.length} of ${tc.evaluator_ids.length} evaluators returned a score`}>
               <AlertTriangle className="h-3 w-3" />
-              {runState!.scores.length}/{tc.evaluator_ids.length}
+              {elsewhere ? tc.evaluator_ids.length : `${runState!.scores.length}/${tc.evaluator_ids.length}`}
             </span>
           ) : tc.evaluator_ids.length}
         </TableCell>
         <TableCell className={`truncate text-xs ${resultStatus === "running" ? "text-primary" : "text-muted-foreground"}`}>
-          {resultStatus === "running" ? `${formatStartedAgo(tc.last_run_at)} · ${runPhaseLabel(runState?.status ?? null)}`
+          {resultStatus === "running" ? `${formatStartedAgo(tc.last_run_at)} · ${phase}`
             : tc.last_run_at ? formatRelativeDateTime(tc.last_run_at, timezone)
             : "Never run"}
         </TableCell>
@@ -875,10 +951,10 @@ function TestCaseRow({
                     <span className="font-mono text-[9.5px] uppercase tracking-wide text-muted-foreground">Latest run</span>
                     <span className={`text-[11.5px] ${resultStatus === "running" ? "text-primary" : "text-muted-foreground"}`}>
                       {resultStatus === "running"
-                        ? runPhaseLabel(runState?.status ?? null)
+                        ? phase
                         : formatRelativeDateTime(tc.last_run_at, timezone)}
                       {latestHistoryEntry && formatDuration(latestHistoryEntry.created_at, latestHistoryEntry.updated_at) && ` · ${formatDuration(latestHistoryEntry.created_at, latestHistoryEntry.updated_at)}`}
-                      {resultStatus !== "running" && ` · manual · ${EVALUATION_MODE_LABELS[runState?.evaluationMode ?? tc.evaluation_mode ?? "on_demand"]}`}
+                      {!elsewhere && resultStatus !== "running" && ` · manual · ${EVALUATION_MODE_LABELS[runState?.evaluationMode ?? tc.evaluation_mode ?? "on_demand"]}`}
                     </span>
                   </>
                 ) : (
@@ -900,6 +976,7 @@ function TestCaseRow({
                 <div className="p-3.5">
                   <ErrorPanel
                     runState={runState}
+                    elsewhere={elsewhere}
                     onRescore={onRescore}
                     rescoring={rescoring}
                     onOpenSession={onOpenSession}
@@ -907,7 +984,7 @@ function TestCaseRow({
                   />
                 </div>
               ) : runState.scores.length === 0 ? (
-                <p className="p-3.5 text-xs text-muted-foreground italic">{runPhaseLabel(runState.status)} — no scores yet.</p>
+                <p className="p-3.5 text-xs text-muted-foreground italic">{phase} — no scores yet.</p>
               ) : (
                 <div className="flex flex-col">
                   {hasPartialErrors(runState) && (
@@ -915,7 +992,7 @@ function TestCaseRow({
                       <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
                       <div className="flex flex-col gap-0.5">
                         <span className="text-[12.5px] font-medium">
-                          {runState.scores.length} of {tc.evaluator_ids.length} evaluators returned a score
+                          {elsewhere ? "Some of it couldn't be scored" : `${runState.scores.length} of ${tc.evaluator_ids.length} evaluators returned a score`}
                         </span>
                         <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-muted-foreground">
                           {runState.errors!.map((e, i) => <li key={i}>{e}</li>)}
@@ -925,6 +1002,7 @@ function TestCaseRow({
                   )}
                   <EvaluatorRows
                     scores={runState.scores}
+                    elsewhere={elsewhere}
                     passThreshold={tc.pass_threshold}
                     sessionId={runState.sessionId}
                     onOpenSession={onOpenSession}
@@ -940,6 +1018,7 @@ function TestCaseRow({
               </div>
               <EarlierRunsList
                 tc={tc}
+                elsewhere={elsewhere}
                 history={history}
                 expandedRunId={expandedRunId}
                 onToggleRun={onToggleRun}
@@ -999,9 +1078,11 @@ function JsonMenu({ onImport, onExport }: { onImport: () => void; onExport: () =
  * Apply/Cancel, no disclosure chrome needed since the dropdown already
  * gates visibility. */
 function ImportJsonPanel({
+  exampleEvaluator,
   onApply,
   onCancel,
 }: {
+  exampleEvaluator: string;
   onApply: (json: string) => Promise<string | null>;
   onCancel: () => void;
 }) {
@@ -1020,7 +1101,7 @@ function ImportJsonPanel({
     <div className="flex flex-col gap-2 rounded-md border bg-muted/30 p-3">
       <Textarea
         autoFocus
-        placeholder='{"test_cases": [{"name": "...", "prompt": "...", "evaluator_ids": ["Builtin.Correctness"]}]}'
+        placeholder={`{"test_cases": [{"name": "...", "prompt": "...", "evaluator_ids": ["${exampleEvaluator}"]}]}`}
         value={value}
         onChange={(e) => { setValue(e.target.value); setError(null); }}
         rows={4}
@@ -1037,10 +1118,13 @@ function ImportJsonPanel({
   );
 }
 
-export function EvaluationTestCases({ agentId, agentName, region, runtimeId, sessions, onRunStarted, onFailingCountChange, onErrorCountChange, onRunningCountChange, onSummaryChange, onFormOpenChange, onOpenSession }: EvaluationTestCasesProps) {
+export function EvaluationTestCases({ agentId, agentName, region, runtimeId, elsewhere, allowedModels, sessions, onRunStarted, onFailingCountChange, onErrorCountChange, onRunningCountChange, onSummaryChange, onFormOpenChange, onOpenSession }: EvaluationTestCasesProps) {
   const [testCases, setTestCases] = useState<EvaluationTestCase[]>([]);
   const [evaluators, setEvaluators] = useState<EvaluatorInfo[]>([]);
   const [models, setModels] = useState<ModelOption[]>([]);
+  const [setup, setSetup] = useState<EvaluationSetup | null>(null);
+  /** A run that waits for a person's yes, with what they should know first. */
+  const [toConfirm, setToConfirm] = useState<{ text: string; start: () => Promise<void> } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState<FormState | null>(null);
@@ -1078,6 +1162,28 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
   }, [agentId]);
 
   useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    setSetup(null);
+    if (elsewhere) getEvaluationSetup(agentId).then(setSetup).catch((e) => toast.error(e instanceof Error ? e.message : "Failed to load the agent's tools"));
+  }, [agentId, elsewhere]);
+
+  const formModels = useMemo(
+    () => (elsewhere ? allowedModels.map((id) => models.find((m) => m.model_id === id) ?? ({ model_id: id, display_name: id } as ModelOption)) : models),
+    [elsewhere, allowedModels, models],
+  );
+
+  /** Start a run, on another backend after asking what it wants asked. It is read anew, since an agent's tools change. */
+  const askThenStart = async (start: () => Promise<void>) => {
+    if (!elsewhere) return start();
+    try {
+      const { before_run } = await getEvaluationSetup(agentId);
+      if (before_run) setToConfirm({ text: before_run, start });
+      else await start();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Failed to start the run");
+    }
+  };
 
   const fetchRunState = useCallback(async (tc: EvaluationTestCase) => {
     if (!tc.last_batch_evaluation_id) return;
@@ -1147,19 +1253,19 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
   useEffect(() => {
     const running = testCases.filter((tc) => {
       const rs = runStates[tc.id];
-      return rs && !rs.loading && classifyResult(true, rs, tc.pass_threshold) === "running";
+      return rs && !rs.loading && classifyResult(true, rs, tc.pass_threshold, elsewhere !== null) === "running";
     });
     if (running.length === 0) return;
     const interval = setInterval(() => {
       for (const tc of running) void fetchRunState(tc);
     }, 2000);
     return () => clearInterval(interval);
-  }, [testCases, runStates, fetchRunState]);
+  }, [testCases, runStates, fetchRunState, elsewhere]);
 
   useEffect(() => {
     const results: ResultStatus[] = testCases.map((tc) => {
       const rs = runStates[tc.id];
-      return classifyResult(!!tc.last_batch_evaluation_id, rs?.loading ? undefined : rs, tc.pass_threshold);
+      return classifyResult(!!tc.last_batch_evaluation_id, rs?.loading ? undefined : rs, tc.pass_threshold, elsewhere !== null);
     });
     onFailingCountChange?.(results.filter((r) => r === "fail").length);
     onErrorCountChange?.(results.filter((r) => r === "error").length);
@@ -1175,7 +1281,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
       results,
       latestRunAt,
     });
-  }, [testCases, runStates, onFailingCountChange, onErrorCountChange, onRunningCountChange, onSummaryChange]);
+  }, [testCases, runStates, elsewhere, onFailingCountChange, onErrorCountChange, onRunningCountChange, onSummaryChange]);
 
   const handleSave = async (andRun: boolean) => {
     if (!form) return;
@@ -1185,9 +1291,10 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
       prompt: form.prompt,
       expected_response: form.expectedResponse.trim() || null,
       evaluator_ids: form.evaluatorIds,
+      expected_tools: form.expectedTools,
       pass_threshold: Number(form.passThreshold) || 0.7,
       model_id: form.modelId || null,
-      evaluation_mode: form.evaluationMode,
+      evaluation_mode: elsewhere ? "on_demand" : form.evaluationMode,
     };
     try {
       const saved = form.id === null
@@ -1196,7 +1303,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
       toast.success(form.id === null ? "Test case created" : "Test case updated");
       setForm(null);
       await load(true);
-      if (andRun) await handleRun(saved);
+      if (andRun) await askThenStart(() => handleRun(saved));
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Failed to save test case");
     } finally {
@@ -1289,6 +1396,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
         prompt: tc.prompt,
         expected_response: tc.expected_response,
         evaluator_ids: tc.evaluator_ids,
+        ...(tc.expected_tools.length > 0 ? { expected_tools: tc.expected_tools } : {}),
         pass_threshold: tc.pass_threshold,
         model_id: tc.model_id,
         evaluation_mode: tc.evaluation_mode,
@@ -1327,9 +1435,10 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
           prompt: String(entry.prompt),
           expected_response: typeof entry.expected_response === "string" ? entry.expected_response : null,
           evaluator_ids: entry.evaluator_ids as string[],
+          expected_tools: Array.isArray(entry.expected_tools) ? entry.expected_tools.map(String) : [],
           pass_threshold: typeof entry.pass_threshold === "number" ? entry.pass_threshold : 0.7,
           model_id: typeof entry.model_id === "string" ? entry.model_id : null,
-          evaluation_mode: entry.evaluation_mode === "on_demand" ? "on_demand" : "batch",
+          evaluation_mode: elsewhere || entry.evaluation_mode === "on_demand" ? "on_demand" : "batch",
         });
         imported++;
       } catch (e) {
@@ -1353,8 +1462,10 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
         </div>
         <TestCaseForm
           form={form}
+          elsewhere={elsewhere}
+          setup={setup}
           evaluators={evaluators}
-          models={models}
+          models={formModels}
           sessions={sessions}
           onChange={setForm}
           onSave={() => void handleSave(false)}
@@ -1369,7 +1480,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
   return (
     <Card>
       <CardHeader>
-        <div className="flex items-start justify-between gap-2">
+        <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="flex items-center gap-2">
             <CardTitle className="text-sm font-medium">Test cases</CardTitle>
             <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">{testCases.length}</span>
@@ -1382,7 +1493,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
                 toast.success(`Copied ${testCases.length} test case${testCases.length === 1 ? "" : "s"} as JSON`);
               }}
             />
-            <Button size="sm" variant="outline" disabled={runningAll || testCases.length === 0} onClick={() => void handleRunAll()} className="gap-1.5">
+            <Button size="sm" variant="outline" disabled={runningAll || testCases.length === 0} onClick={() => void askThenStart(handleRunAll)} className="gap-1.5">
               {runningAll ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
               Run all
             </Button>
@@ -1391,11 +1502,16 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
             </Button>
           </div>
         </div>
-        <p className="text-[12.5px] text-muted-foreground">Prompts run against this agent and scored by AgentCore evaluators.</p>
+        <p className="text-[12.5px] text-muted-foreground">
+          {elsewhere
+            ? `A test case is a question for this agent and what makes an answer to it good. Each run asks the agent for real, and ${elsewhere} scores the answer.`
+            : "Prompts run against this agent and scored by AgentCore evaluators."}
+        </p>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         {importOpen && (
           <ImportJsonPanel
+            exampleEvaluator={elsewhere ? evaluators[0]?.id ?? "..." : "Builtin.Correctness"}
             onApply={async (json) => {
               const err = await handleImportJson(json);
               if (!err) setImportOpen(false);
@@ -1421,7 +1537,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
 
         {!loading && testCases.length > 0 && (
           <div className="rounded-md border overflow-hidden">
-            <Table className="table-fixed">
+            <Table className="min-w-[560px] table-fixed">
               <colgroup>
                 <col style={{ width: 16 }} />
                 <col />
@@ -1445,6 +1561,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
                   <TestCaseRow
                     key={tc.id}
                     tc={tc}
+                    elsewhere={elsewhere}
                     expanded={expandedId === tc.id}
                     onToggle={() => {
                       // Expanding only loads run history — the latest-run
@@ -1471,12 +1588,13 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
                       prompt: tc.prompt,
                       expectedResponse: tc.expected_response ?? "",
                       evaluatorIds: tc.evaluator_ids,
+                      expectedTools: tc.expected_tools,
                       passThreshold: String(tc.pass_threshold),
                       modelId: tc.model_id ?? "",
                       evaluationMode: tc.evaluation_mode ?? "on_demand",
                     })}
                     onDelete={() => setDeleteTarget(tc)}
-                    onRun={() => void handleRun(tc)}
+                    onRun={() => void askThenStart(() => handleRun(tc))}
                     onRescore={() => void handleRescore(tc)}
                     onStop={() => void handleStop(tc)}
                     stopping={stoppingId === tc.id}
@@ -1485,7 +1603,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
                     deleting={deletingId === tc.id}
                     runState={runStates[tc.id]}
                     onOpenSession={onOpenSession}
-                    logGroupUrl={runtimeId ? cloudWatchLogGroupUrl(region, agentLogGroupName(runtimeId)) : null}
+                    logGroupUrl={!elsewhere && runtimeId ? cloudWatchLogGroupUrl(region, agentLogGroupName(runtimeId)) : null}
                   />
                 ))}
               </TableBody>
@@ -1494,7 +1612,9 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
         )}
         {!loading && testCases.length > 0 && (
           <p className="text-[12px] text-muted-foreground">
-            Scores of 0.70 or higher pass by default. Click a row for evaluator details and run history.
+            {elsewhere
+              ? "Passed: every score reached the test case's threshold. Failed: at least one stayed below. Couldn't score: nobody could judge the answer, so it counts as neither. The judge is a model and can be mistaken; click a row to read its reasons."
+              : "Scores of 0.70 or higher pass by default. Click a row for evaluator details and run history."}
           </p>
         )}
       </CardContent>
@@ -1503,12 +1623,24 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, ses
         onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
         title="Delete test case"
         description={deleteTarget
-          ? `Delete test case "${deleteTarget.name}" and its run history? Its batch evaluation jobs are deleted in AWS too, unless another test case's run shares them. This cannot be undone.`
+          ? `Delete test case "${deleteTarget.name}" and its run history?${elsewhere ? "" : " Its batch evaluation jobs are deleted in AWS too, unless another test case's run shares them."} This cannot be undone.`
           : ""}
         confirmLabel="Delete"
         onConfirm={() => {
           if (deleteTarget) void handleDelete(deleteTarget);
           setDeleteTarget(null);
+        }}
+      />
+      <ConfirmDialog
+        open={toConfirm !== null}
+        onOpenChange={(open) => { if (!open) setToConfirm(null); }}
+        title="Run this for real?"
+        description={toConfirm?.text ?? ""}
+        confirmLabel="Run"
+        destructive={false}
+        onConfirm={() => {
+          void toConfirm?.start();
+          setToConfirm(null);
         }}
       />
     </Card>
