@@ -12,7 +12,7 @@ import { StatusPill } from "@/components/StatusPill";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useTimezone } from "@/contexts/TimezoneContext";
 import { formatRelativeDateTime } from "@/lib/format";
-import { evaluatorShortName, scoreVariant, formatScore, averageScore, classifyResult, hasPartialErrors, cloudWatchLogGroupUrl, agentLogGroupName, runPhaseLabel, RUNNING_STATUSES, type ResultStatus } from "@/lib/evaluations";
+import { evaluatorShortName, scoreVariant, formatScore, decidingScore, classifyResult, hasPartialErrors, cloudWatchLogGroupUrl, agentLogGroupName, runPhaseLabel, RUNNING_STATUSES, type ResultStatus } from "@/lib/evaluations";
 import { fetchModels } from "@/api/agents";
 import {
   getEvaluationSetup,
@@ -517,6 +517,7 @@ function EvaluatorExplanation({ text }: { text: string }) {
  * expanding in place at the card's full width fits the same text in ~5. */
 function EvaluatorRows({
   scores,
+  elsewhere,
   passThreshold,
   sessionId,
   onOpenSession,
@@ -524,6 +525,7 @@ function EvaluatorRows({
   bordered = true,
 }: {
   scores: TestCaseScoreDetail[];
+  elsewhere: string | null;
   passThreshold: number;
   sessionId?: string | null;
   onOpenSession?: (sessionId: string) => void;
@@ -554,7 +556,7 @@ function EvaluatorRows({
   };
 
   const allOpen = scores.length > 0 && expanded.size === scores.length;
-  const overall = averageScore(scores);
+  const overall = decidingScore(scores, elsewhere !== null);
 
   return (
     <div className={`flex flex-col ${bordered ? "rounded-md border" : ""}`}>
@@ -610,7 +612,7 @@ function EvaluatorRows({
       })}
       {footer && scores.length > 0 && (
         <div className="flex items-center border-t px-3.5 py-2 text-[12px] text-muted-foreground">
-          <span>Average {overall === null ? "—" : overall.toFixed(2)} · pass threshold {passThreshold.toFixed(2)}</span>
+          <span>{elsewhere ? "Lowest" : "Average"} {overall === null ? "—" : overall.toFixed(2)} · pass threshold {passThreshold.toFixed(2)}</span>
           <button
             type="button"
             className="ml-auto text-primary hover:underline"
@@ -678,7 +680,7 @@ function EarlierRunsList({
           : isError
             ? `Couldn't score${run.errors[0] ? `: ${run.errors[0]}` : ""}`
             : null;
-        const score = runDetail && !runDetail.loading ? averageScore(runDetail.scores) : null;
+        const score = runDetail && !runDetail.loading ? decidingScore(runDetail.scores, elsewhere !== null) : null;
         return (
           <div key={run.batch_evaluation_id} className="rounded-md border">
             <button
@@ -708,6 +710,7 @@ function EarlierRunsList({
                 ) : (
                   <EvaluatorRows
                     scores={runDetail.scores}
+                    elsewhere={elsewhere}
                     passThreshold={tc.pass_threshold}
                     sessionId={runDetail.sessionId}
                     onOpenSession={onOpenSession}
@@ -850,8 +853,8 @@ function TestCaseRow({
   logGroupUrl: string | null;
 }) {
   const { timezone } = useTimezone();
-  const overall = runState ? averageScore(runState.scores) : null;
-  const resultStatus = classifyResult(!!tc.last_batch_evaluation_id, runState?.loading ? undefined : runState, tc.pass_threshold);
+  const overall = runState ? decidingScore(runState.scores, elsewhere !== null) : null;
+  const resultStatus = classifyResult(!!tc.last_batch_evaluation_id, runState?.loading ? undefined : runState, tc.pass_threshold, elsewhere !== null);
   const resultLabel = resultStatus === "pass" ? "PASS"
     : resultStatus === "fail" ? "FAIL"
     : resultStatus === "error" ? (elsewhere ? "NO SCORE" : "ERROR")
@@ -999,6 +1002,7 @@ function TestCaseRow({
                   )}
                   <EvaluatorRows
                     scores={runState.scores}
+                    elsewhere={elsewhere}
                     passThreshold={tc.pass_threshold}
                     sessionId={runState.sessionId}
                     onOpenSession={onOpenSession}
@@ -1249,19 +1253,19 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
   useEffect(() => {
     const running = testCases.filter((tc) => {
       const rs = runStates[tc.id];
-      return rs && !rs.loading && classifyResult(true, rs, tc.pass_threshold) === "running";
+      return rs && !rs.loading && classifyResult(true, rs, tc.pass_threshold, elsewhere !== null) === "running";
     });
     if (running.length === 0) return;
     const interval = setInterval(() => {
       for (const tc of running) void fetchRunState(tc);
     }, 2000);
     return () => clearInterval(interval);
-  }, [testCases, runStates, fetchRunState]);
+  }, [testCases, runStates, fetchRunState, elsewhere]);
 
   useEffect(() => {
     const results: ResultStatus[] = testCases.map((tc) => {
       const rs = runStates[tc.id];
-      return classifyResult(!!tc.last_batch_evaluation_id, rs?.loading ? undefined : rs, tc.pass_threshold);
+      return classifyResult(!!tc.last_batch_evaluation_id, rs?.loading ? undefined : rs, tc.pass_threshold, elsewhere !== null);
     });
     onFailingCountChange?.(results.filter((r) => r === "fail").length);
     onErrorCountChange?.(results.filter((r) => r === "error").length);
@@ -1277,7 +1281,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
       results,
       latestRunAt,
     });
-  }, [testCases, runStates, onFailingCountChange, onErrorCountChange, onRunningCountChange, onSummaryChange]);
+  }, [testCases, runStates, elsewhere, onFailingCountChange, onErrorCountChange, onRunningCountChange, onSummaryChange]);
 
   const handleSave = async (andRun: boolean) => {
     if (!form) return;
@@ -1609,7 +1613,7 @@ export function EvaluationTestCases({ agentId, agentName, region, runtimeId, els
         {!loading && testCases.length > 0 && (
           <p className="text-[12px] text-muted-foreground">
             {elsewhere
-              ? "Passed: the average score reached the test case's threshold. Failed: it stayed below. Couldn't score: nobody could judge the answer, so it counts as neither. The judge is a model and can be mistaken; click a row to read its reasons."
+              ? "Passed: every score reached the test case's threshold. Failed: at least one stayed below. Couldn't score: nobody could judge the answer, so it counts as neither. The judge is a model and can be mistaken; click a row to read its reasons."
               : "Scores of 0.70 or higher pass by default. Click a row for evaluator details and run history."}
           </p>
         )}

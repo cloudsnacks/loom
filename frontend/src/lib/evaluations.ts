@@ -27,6 +27,14 @@ export function averageScore(scores: { value: number | null }[]): number | null 
   return values.reduce((a, b) => a + b, 0) / values.length;
 }
 
+/** Modified by cloudsnacks (FORK_PATCHES.md): the score a run passes or fails by. AgentCore's is the average. On
+ * another backend every score has to reach the threshold, or good marks for the tools would hide a wrong answer. */
+export function decidingScore(scores: { value: number | null }[], everyScoreCounts: boolean): number | null {
+  if (!everyScoreCounts) return averageScore(scores);
+  const values = scores.map((s) => s.value).filter((v): v is number => v !== null);
+  return values.length === 0 ? null : Math.min(...values);
+}
+
 /** What a test case's latest run can mean. PASS/FAIL mean the run finished
  * and scored; ERROR means it never got far enough to be scored (no trace
  * spans, timeout, evaluator failure) — a pipeline problem, not a verdict on
@@ -73,13 +81,13 @@ export function runPhaseLabel(status: string | null): string {
  * (one evaluator failed, another didn't) is a PASS/FAIL with a partial-
  * failure warning (see hasPartialErrors), not a hard ERROR — ERROR means no
  * evaluator produced anything to judge by. */
-export function classifyResult(hasRun: boolean, run: RunLike | undefined, passThreshold: number): ResultStatus {
+export function classifyResult(hasRun: boolean, run: RunLike | undefined, passThreshold: number, everyScoreCounts = false): ResultStatus {
   if (!hasRun) return "not_run";
   if (!run) return "running";
   if (run.status !== null && RUNNING_STATUSES.has(run.status)) return "running";
   if (run.status === "STOPPED") return "stopped";
   if (run.status === "FAILED") return "error";
-  const overall = averageScore(run.scores);
+  const overall = decidingScore(run.scores, everyScoreCounts);
   if (overall === null) return "error";
   return overall >= passThreshold ? "pass" : "fail";
 }
