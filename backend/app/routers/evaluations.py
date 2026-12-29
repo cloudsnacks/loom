@@ -465,7 +465,7 @@ def _check_for_backend(agent: Agent, request: TestCaseRequest) -> None:
     if unknown := [i for i in request.evaluator_ids if i not in offered]:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"There is no evaluator {json.dumps(unknown[0][:60])}. It can be: {', '.join(sorted(offered)) or 'nothing at the moment'}.",
+            detail=f"There is no check {json.dumps(unknown[0][:60])}. It can be: {', '.join(sorted(offered)) or 'nothing at the moment'}.",
         )
     request.evaluation_mode = EVALUATION_MODE_ON_DEMAND
 

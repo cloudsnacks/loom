@@ -161,7 +161,7 @@ class TestBackendEvaluations(unittest.TestCase):
         self.assertEqual((case["evaluation_mode"], case["expected_tools"]), ("on_demand", ["search"]))
         refused = self.client.post(f"{self.url}/test-cases", json=CASE | {"evaluator_ids": ["right", "Builtin.Correctness"]})
         self.assertEqual(refused.status_code, 422)
-        self.assertEqual(refused.json()["detail"], 'There is no evaluator "Builtin.Correctness". It can be: kind, right.')
+        self.assertEqual(refused.json()["detail"], 'There is no check "Builtin.Correctness". It can be: kind, right.')
         changed = self.client.put(f"{self.url}/test-cases/{case['id']}", json=CASE | {"expected_tools": []}).json()
         self.assertEqual(changed["expected_tools"], [])
 

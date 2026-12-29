@@ -76,8 +76,8 @@ export function AgentDetailPage({
   const [agentBackend, setAgentBackend] = useState<AgentBackendInfo | null>(null);
   useEffect(() => { getAgentBackend(agent.id).then(setAgentBackend).catch(() => setAgentBackend(null)); }, [agent.id]);
   const evaluationsUnavailable = unavailableReason(agentBackend, "evaluations");
-  const scoresLiveTraffic = !unavailableReason(agentBackend, "online_evaluations");
   const onAgentCore = agent.source !== "backend";
+  const scoresLiveTraffic = onAgentCore || (agentBackend?.capabilities.includes("online_evaluations") ?? false);
   const [evalOverviewLoading, setEvalOverviewLoading] = useState(true);
   const [editingDescription, setEditingDescription] = useState(false);
   const [descriptionDraft, setDescriptionDraft] = useState("");
@@ -259,7 +259,7 @@ export function AgentDetailPage({
                 </span>
               ) : errorCount > 0 ? (
                 <span className="rounded-full bg-warning px-1.5 py-0 text-[10px] font-medium text-white">
-                  {errorCount} error
+                  {errorCount} {onAgentCore ? "error" : "not scored"}
                 </span>
               ) : runningCount > 0 ? (
                 <span className="rounded-full bg-primary/10 px-1.5 py-0 text-[10px] font-medium text-primary">
@@ -477,7 +477,7 @@ export function AgentDetailPage({
             agentName={agent.name ?? agent.runtime_id}
             region={agent.region}
             runtimeId={agent.runtime_id}
-            elsewhere={agentBackend && agentBackend.kind !== "agentcore" ? agentBackend.display_name : null}
+            elsewhere={onAgentCore ? null : agentBackend?.display_name ?? "The agent's backend"}
             allowedModels={agent.allowed_model_ids}
             sessions={sessions}
             onRunStarted={loadEvalOverview}
